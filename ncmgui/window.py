@@ -1284,7 +1284,6 @@ class MainWindow(QMainWindow):
         手动删掉凭据时，文件签名会变化，这里据此触发。
         """
         signature = self._cookie_signature()
-        exists = signature is not None
         changed = signature != self._cookie_stamp
         self._cookie_stamp = signature
         if changed:
@@ -1293,7 +1292,11 @@ class MainWindow(QMainWindow):
             if reporter is not None:
                 reporter.invalidate()
 
-        if not exists:
+        # 不能只看文件是否存在：扫码流程一开始就会写一份匿名 Cookie，
+        # 若据此判定「已登录」，账号页会立刻把还在等待手机确认的 ncmctl
+        # 终止掉，登录就此失败。必须等文件里真正出现 MUSIC_U。
+        home = self.cfg.get("home", "")
+        if not ncmctl.is_logged_in(home):
             self._set_logged_in(False)
             return
         if not self._logged_in:

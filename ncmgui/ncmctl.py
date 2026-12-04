@@ -254,11 +254,27 @@ def cookie_path(home: str = "") -> Path:
 
 
 def is_logged_in(home: str = "") -> bool:
-    """cookie.json 存在即认为已登录（与 ncmctl 的持久化位置一致）。"""
+    """凭据文件里有非空的 ``MUSIC_U`` 才算已登录。
+
+    只看文件是否存在会误判：会话过期后 ncmctl 仍会写回一份只有匿名
+    Cookie 的 cookie.json（NMTID / deviceId 等），界面却显示「已登录」，
+    随后每个接口再报缺少凭据，用户完全摸不着头脑。
+    """
     try:
-        return cookie_path(home).is_file()
-    except OSError:
+        import json
+
+        data = json.loads(cookie_path(home).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return False
+    for group in data.values():
+        if not isinstance(group, dict):
+            continue
+        for cookie in group.values():
+            if (isinstance(cookie, dict)
+                    and cookie.get("Name") == "MUSIC_U"
+                    and str(cookie.get("Value") or "")):
+                return True
+    return False
 
 
 def login_timestamp(home: str = "") -> float | None:

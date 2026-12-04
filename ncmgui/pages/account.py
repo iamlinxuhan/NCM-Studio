@@ -253,7 +253,9 @@ class AccountPage(BasePage):
         self.profile_card.set_logged_in(logged_in)
         self.profile_card.set_profile(self.window.client.profile if logged_in else {})
         if logged_in:
-            self._stop_qrcode("登录成功")
+            # 不要在这里终止等待进程：cookie 落盘可能早于 ncmctl 退出，
+            # 立刻 stop() 会让它来不及走完收尾。让它自己退出，
+            # _on_qr_finished 会清理二维码目录。
             self.qr_status.setText("✅ 登录成功，凭据已保存。")
 
     def _query_userinfo(self) -> None:
