@@ -475,7 +475,7 @@ class SettingsPage(BasePage):
             "更新源",
             [
                 ("自动：个人站点优先，失败回退 GitHub", "auto"),
-                ("个人站点（dl.linxuhan.top）", "site"),
+                ("个人站点（dl.linxuhan.com）", "site"),
                 ("GitHub", "github"),
             ],
             str(self.cfg.get("update.source", "auto") or "auto"),

@@ -57,9 +57,9 @@ SIG_ASSET = "SHA256SUMS.sig"
 
 #: 个人站点。版本检查走这里的小 JSON，安装包走 Cloudflare Worker 的下载
 #: 镜像 —— 国内访问比 api.github.com / github.com 稳定得多。
-SITE_PAGE = "https://www.linxuhan.top/NCM-Studio/"
+SITE_PAGE = "https://www.linxuhan.com/NCM-Studio/"
 SITE_VERSION = f"{SITE_PAGE}version.json"
-MIRROR_BASE = "https://dl.linxuhan.top/NCM-Studio"
+MIRROR_BASE = "https://dl.linxuhan.com/NCM-Studio"
 
 #: tag / 文件名要能安全地拼进 URL，规则与 Cloudflare Worker 保持一致。
 _SAFE_TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -1411,7 +1411,7 @@ def _selftest() -> int:
 
     # ---- 更新源：个人站点优先、GitHub 回退
     check("镜像地址", mirror_url("v1.2.3", "a.AppImage"),
-          "https://dl.linxuhan.top/NCM-Studio/v1.2.3/a.AppImage")
+          "https://dl.linxuhan.com/NCM-Studio/v1.2.3/a.AppImage")
     check("镜像地址拒绝非法 tag", mirror_url("v1/2", "a"), "")
     check("GitHub 下载地址", github_url("v1.2.3", "a.AppImage"),
           "https://github.com/iamlinxuhan/NCM-Studio/releases/download/"
