@@ -1,14 +1,18 @@
 """歌单详情页的网易云式歌曲列表。
 
-列结构：序号 / 封面+标题+歌手 / 专辑 / 喜欢 / 时长。视图自己绘制封面和
-双行标题，点击喜欢列会发出 likeRequested；页面只需要接现有业务动作。
+列结构：序号 / 封面+标题+歌手 / 专辑 / 喜欢 / 本地 / 时长。视图自己绘制
+封面和双行标题，点击喜欢列会发出 likeRequested；页面只需要接现有业务动作。
 """
 from __future__ import annotations
 
+import re
 from typing import Callable, Sequence
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import (
+    QAbstractTableModel, QModelIndex, QPointF, QRect, QRectF, QSize,
+    QSortFilterProxyModel, Qt, Signal,
+)
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QHeaderView, QStyle, QStyledItemDelegate, QTableView,
 )
@@ -17,11 +21,34 @@ from .. import theme
 from ..resolver import Song
 from .playbackbar import HEART_COLOR, _heart_pixmap
 
-_HEADERS = ("#", "标题", "专辑", "喜欢", "时长")
+_HEADERS = ("#", "标题", "专辑", "喜欢", "本地", "时长")
+
+# ncmctl 下载进度行：标题[进度条] 已下载/总量 百分比%
+_DOWNLOAD_PROGRESS_RE = re.compile(
+    r"^(?:\[[^\]]+\])?(?P<title>.+)\[(?P<bar>[^\]]*)\]\s*\S.*?(?P<pct>\d+(?:\.\d+)?)%\s*$"
+)
+
+
+def parse_download_progress(text: str) -> tuple[str, float] | None:
+    """解析 ncmctl 的下载进度行，返回 (歌曲主标题, 0-100 百分比)。"""
+    line = str(text or "").strip()
+    match = _DOWNLOAD_PROGRESS_RE.match(line)
+    if match is None:
+        return None
+    try:
+        percent = max(0.0, min(100.0, float(match.group("pct"))))
+    except (TypeError, ValueError):
+        return None
+    title = match.group("title").rstrip()
+    return title, percent
+
+
+def _squash(text: str) -> str:
+    return "".join(str(text or "").split())
 
 
 class NetEaseSongModel(QAbstractTableModel):
-    COL_INDEX, COL_TITLE, COL_ALBUM, COL_LIKE, COL_DURATION = range(5)
+    COL_INDEX, COL_TITLE, COL_ALBUM, COL_LIKE, COL_EXTRA, COL_DURATION = range(6)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -30,6 +57,9 @@ class NetEaseSongModel(QAbstractTableModel):
         self._paused = False
         self._covers: dict[int, QPixmap] = {}
         self._liked: Callable[[Song], bool] | None = None
+        self._downloaded: set[int] = set()
+        self._downloaded_dir = ""
+        self._progress: dict[int, float] = {}
 
     def set_songs(self, songs: Sequence[Song]) -> None:
         self.beginResetModel()
@@ -69,6 +99,56 @@ class NetEaseSongModel(QAbstractTableModel):
     @property
     def playing_id(self) -> int | None:
         return self._playing_id
+
+    def set_downloaded(self, ids, directory: str = "") -> None:
+        self._downloaded = {int(item) for item in ids}
+        self._downloaded_dir = str(directory or "")
+        for song_id in self._downloaded:
+            if self._progress.get(song_id, 0.0) >= 99.5:
+                self._progress.pop(song_id, None)
+        if self._songs:
+            self.dataChanged.emit(
+                self.index(0, self.COL_EXTRA),
+                self.index(len(self._songs) - 1, self.COL_EXTRA),
+            )
+
+    def is_downloaded(self, song: Song) -> bool:
+        return int(song.id) in self._downloaded
+
+    def progress(self, song: Song) -> float | None:
+        return self._progress.get(int(song.id))
+
+    def set_progress(self, song_id: int, percent: float) -> None:
+        song_id = int(song_id)
+        percent = max(0.0, min(100.0, float(percent)))
+        if self._progress.get(song_id) == percent:
+            return
+        self._progress[song_id] = percent
+        row = self.row_of(song_id)
+        if row is not None:
+            self.dataChanged.emit(self.index(row, self.COL_EXTRA), self.index(row, self.COL_EXTRA))
+
+    def clear_progress(self) -> None:
+        if not self._progress:
+            return
+        self._progress.clear()
+        if self._songs:
+            self.dataChanged.emit(
+                self.index(0, self.COL_EXTRA),
+                self.index(len(self._songs) - 1, self.COL_EXTRA),
+            )
+
+    def song_id_for_title(self, title: str) -> int | None:
+        key = _squash(title)
+        if not key:
+            return None
+        truncated = key.endswith("...")
+        stem = key[:-3] if truncated else key
+        for song in self._songs:
+            base = _squash(song.base)
+            if base == stem or (truncated and stem and base.startswith(stem)):
+                return int(song.id)
+        return None
 
     def set_liked_provider(self, provider: Callable[[Song], bool] | None) -> None:
         self._liked = provider
@@ -122,6 +202,9 @@ class NetEaseSongModel(QAbstractTableModel):
                 return song.album or "—"
             if col == self.COL_LIKE:
                 return "♥" if self.is_liked(song) else "♡"
+            if col == self.COL_EXTRA:
+                # 由 DownloadStatusDelegate 绘制进度环 / ✓
+                return ""
             if col == self.COL_DURATION:
                 return song.duration_text
         if role == Qt.ItemDataRole.BackgroundRole and playing:
@@ -135,12 +218,19 @@ class NetEaseSongModel(QAbstractTableModel):
                 return QColor(theme.TEXT_DIM)
             if col == self.COL_LIKE:
                 return QColor(HEART_COLOR if self.is_liked(song) else theme.TEXT_MUTE)
+            if col == self.COL_EXTRA and self.is_downloaded(song):
+                return QColor(theme.GREEN)
             if playing:
                 return QColor(theme.CYAN)
         if role == Qt.ItemDataRole.TextAlignmentRole:
-            if col in (self.COL_INDEX, self.COL_LIKE, self.COL_DURATION):
+            if col in (self.COL_INDEX, self.COL_LIKE, self.COL_EXTRA, self.COL_DURATION):
                 return int(Qt.AlignmentFlag.AlignCenter)
         if role == Qt.ItemDataRole.ToolTipRole:
+            if self.is_downloaded(song) and self._downloaded_dir:
+                return f"{song.display}\n已下载到 {self._downloaded_dir}"
+            percent = self._progress.get(int(song.id))
+            if percent is not None:
+                return f"{song.display}\n正在下载 {percent:.0f}%"
             return song.display
         return None
 
@@ -224,6 +314,52 @@ class _TitleDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class DownloadStatusDelegate(QStyledItemDelegate):
+    """「本地」列：下载中画圆形进度环，完成后画绿色 ✓。"""
+
+    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
+        super().paint(painter, option, index)
+        model = index.model()
+        source_model = model
+        source_index = index
+        if isinstance(model, QSortFilterProxyModel):
+            source_index = model.mapToSource(index)
+            source_model = model.sourceModel()
+        song_at = getattr(source_model, "song_at", None)
+        if not callable(song_at):
+            return
+        song = song_at(source_index.row())
+        if song is None:
+            return
+        downloaded = bool(getattr(source_model, "is_downloaded", lambda _s: False)(song))
+        progress_fn = getattr(source_model, "progress", None)
+        percent = progress_fn(song) if callable(progress_fn) else None
+        if not downloaded and percent is None:
+            return
+        rect = option.rect
+        cx, cy = rect.center().x() + 0.5, rect.center().y() + 0.5
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if downloaded or (percent is not None and percent >= 99.5):
+            pen = QPen(QColor(theme.GREEN), 2.6, Qt.PenStyle.SolidLine,
+                       Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(cx - 4.6, cy + 0.2), QPointF(cx - 1.2, cy + 3.6))
+            painter.drawLine(QPointF(cx - 1.2, cy + 3.6), QPointF(cx + 5.2, cy - 3.8))
+        else:
+            radius = 7.5
+            ring_rect = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(theme.BORDER_HI), 2.2))
+            painter.drawEllipse(ring_rect)
+            frac = max(0.0, min(1.0, float(percent) / 100.0))
+            if frac > 0.0:
+                painter.setPen(QPen(QColor(theme.CYAN), 2.4, Qt.PenStyle.SolidLine,
+                                    Qt.PenCapStyle.RoundCap))
+                painter.drawArc(ring_rect, 90 * 16, -int(360 * 16 * frac))
+        painter.restore()
+
+
 class NetEaseSongView(QTableView):
     songActivated = Signal(object)
     contextMenuRequested = Signal(object, object)
@@ -249,6 +385,7 @@ class NetEaseSongView(QTableView):
         self._cover_requester: Callable[[Song], None] | None = None
         self.verticalScrollBar().valueChanged.connect(self._request_visible_covers)
         self.setItemDelegateForColumn(NetEaseSongModel.COL_TITLE, _TitleDelegate(self))
+        self.setItemDelegateForColumn(NetEaseSongModel.COL_EXTRA, DownloadStatusDelegate(self))
 
     def setModel(self, model) -> None:  # noqa: N802
         super().setModel(model)
@@ -257,10 +394,12 @@ class NetEaseSongView(QTableView):
         header.setSectionResizeMode(NetEaseSongModel.COL_TITLE, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(NetEaseSongModel.COL_ALBUM, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(NetEaseSongModel.COL_LIKE, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(NetEaseSongModel.COL_EXTRA, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(NetEaseSongModel.COL_DURATION, QHeaderView.ResizeMode.Fixed)
         self.setColumnWidth(NetEaseSongModel.COL_INDEX, 52)
         self.setColumnWidth(NetEaseSongModel.COL_ALBUM, 220)
         self.setColumnWidth(NetEaseSongModel.COL_LIKE, 58)
+        self.setColumnWidth(NetEaseSongModel.COL_EXTRA, 56)
         self.setColumnWidth(NetEaseSongModel.COL_DURATION, 70)
         if model is not None:
             model.modelReset.connect(self._request_visible_covers)

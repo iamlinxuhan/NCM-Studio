@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from pathlib import Path
 from typing import Sequence
 
 from PySide6.QtCore import Qt, Signal
@@ -30,10 +31,14 @@ from PySide6.QtWidgets import (
 from .. import theme
 from ..api import ApiError, AuthRequired
 from ..images import placeholder, rounded, tint_colors
+from ..lyrics import index_audio
 from ..resolver import PLAYLIST_URL, Song
 from ..widgets.card import accent_button, danger_button, ghost_button
 from ..widgets.covercard import CoverGrid
-from ..widgets.netease_list import NetEaseSongModel, NetEaseSongView
+from ..widgets.netease_list import (
+    DownloadStatusDelegate, NetEaseSongModel, NetEaseSongView,
+    parse_download_progress,
+)
 from ..widgets.pager import Pager
 from ..workers import BackgroundTask
 from .base import BasePage
@@ -84,6 +89,8 @@ class CollectionPage(BasePage):
         self.window.covers.coverReady.connect(self._on_cover_ready)
         self.actions.likedChanged.connect(self._refresh_marker)
         self.actions.likedChanged.connect(self.model.refresh_liked)
+        self._connect_download_signals()
+        self._refresh_downloaded()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -229,6 +236,7 @@ class CollectionPage(BasePage):
         self.table.contextMenuRequested.connect(self._show_menu)
         self.table.likeRequested.connect(self.actions.toggle_like)
         self.table.set_cover_requester(self._request_cover)
+        self.table.setItemDelegateForColumn(NetEaseSongModel.COL_EXTRA, DownloadStatusDelegate(self.table))
         songs_layout.addWidget(self.table, 1)
         self.pager = Pager()
         self.pager.pageChanged.connect(self._load_song_page)
@@ -305,6 +313,46 @@ class CollectionPage(BasePage):
             self.model.set_cover(song.id, cached)
         else:
             self.window.covers.request(song)
+
+    def _connect_download_signals(self) -> None:
+        if getattr(self, "_download_signals_connected", False):
+            return
+        page = self.window.pages.get("download")
+        if page is None:
+            return
+        line_signal = getattr(page, "downloadLine", None)
+        if line_signal is not None:
+            line_signal.connect(self._on_download_line)
+        finished_signal = getattr(page, "downloadFinished", None)
+        if finished_signal is not None:
+            finished_signal.connect(self._on_download_finished)
+        self._download_signals_connected = True
+
+    def _on_download_line(self, text: str) -> None:
+        parsed = parse_download_progress(text)
+        if parsed is None:
+            return
+        title, percent = parsed
+        song_id = self.model.song_id_for_title(title)
+        if song_id is not None:
+            self.model.set_progress(song_id, percent)
+
+    def _on_download_finished(self, _code: int) -> None:
+        self.model.clear_progress()
+        self._refresh_downloaded()
+
+    def _refresh_downloaded(self) -> None:
+        output = str(self.cfg.get("download.output", "") or "").strip()
+        directory = str(Path(output).expanduser()) if output else ""
+        try:
+            index = index_audio(directory) if directory else {}
+        except Exception:
+            index = {}
+        downloaded = {
+            song.id for song in self._songs
+            if song.base in index
+        }
+        self.model.set_downloaded(downloaded, directory)
 
     def _on_cover_ready(self, song_id: int, pixmap) -> None:
         self.model.set_cover(int(song_id), pixmap)
@@ -403,6 +451,7 @@ class CollectionPage(BasePage):
         self.status.setText("")
         self._apply_entity()
         self._apply_filter(self._filter_query)
+        self._refresh_downloaded()
         self._set_actions_enabled(bool(self._songs))
         self._sync_pager()
         self._refresh_marker()
@@ -550,6 +599,7 @@ class CollectionPage(BasePage):
             self._songs = list(songs)
             self._has_more = bool(more)
             self._apply_filter(self._filter_query)
+            self._refresh_downloaded()
             self.status.setText("")
             self._sync_pager()
             self._refresh_marker()
@@ -773,6 +823,7 @@ class CollectionPage(BasePage):
             self._songs = [item for item in self._songs if item.id != song.id]
             self._total = max(0, self._total - 1)
             self._apply_filter(self._filter_query)
+            self._refresh_downloaded()
             self._sync_pager()
             self.window.toast("已从歌单移除")
 
@@ -791,6 +842,8 @@ class CollectionPage(BasePage):
 
     def on_show(self) -> None:
         self.actions.ensure_liked()
+        self._connect_download_signals()
+        self._refresh_downloaded()
         self._refresh_marker()
 
     def shutdown(self) -> None:

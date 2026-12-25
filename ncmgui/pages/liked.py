@@ -51,6 +51,7 @@ from ..playback import STATE_PLAYING
 from ..resolver import Song
 from ..widgets.card import ghost_button
 from ..widgets.form import combo_data, set_combo_data
+from ..widgets.netease_list import DownloadStatusDelegate, parse_download_progress
 from ..widgets.playmarker import PlayMarkerDelegate
 from ..workers import BackgroundTask
 from .base import BasePage
@@ -77,6 +78,7 @@ class LikedTableModel(QAbstractTableModel):
         self._paused = False
         self._downloaded: set[int] = set()
         self._downloaded_dir = ""
+        self._progress: dict[int, float] = {}
 
     # ------------------------------------------------------------ 数据源
 
@@ -140,10 +142,51 @@ class LikedTableModel(QAbstractTableModel):
     def set_downloaded(self, ids: Iterable[int], directory: str = "") -> None:
         self._downloaded = set(ids)
         self._downloaded_dir = directory
+        for song_id in self._downloaded:
+            if self._progress.get(song_id, 0.0) >= 99.5:
+                self._progress.pop(song_id, None)
         if self._songs:
             self.dataChanged.emit(
                 self.index(0, 0), self.index(len(self._songs) - 1, self.columnCount() - 1)
             )
+
+    def progress(self, song: Song) -> float | None:
+        return self._progress.get(int(song.id))
+
+    def is_downloaded(self, song: Song) -> bool:
+        return int(song.id) in self._downloaded
+
+    def set_progress(self, song_id: int, percent: float) -> None:
+        song_id = int(song_id)
+        percent = max(0.0, min(100.0, float(percent)))
+        if self._progress.get(song_id) == percent:
+            return
+        self._progress[song_id] = percent
+        row = self.row_of(song_id)
+        if row is not None:
+            self.dataChanged.emit(self.index(row, self.COL_LOCAL), self.index(row, self.COL_LOCAL))
+
+    def clear_progress(self) -> None:
+        if not self._progress:
+            return
+        self._progress.clear()
+        if self._songs:
+            self.dataChanged.emit(
+                self.index(0, self.COL_LOCAL),
+                self.index(len(self._songs) - 1, self.COL_LOCAL),
+            )
+
+    def song_id_for_title(self, title: str) -> int | None:
+        key = "".join(str(title or "").split())
+        if not key:
+            return None
+        truncated = key.endswith("...")
+        stem = key[:-3] if truncated else key
+        for song in self._songs:
+            base = "".join(song.base.split())
+            if base == stem or (truncated and stem and base.startswith(stem)):
+                return int(song.id)
+        return None
 
     # ------------------------------------------------------------ 模型接口
 
@@ -184,7 +227,8 @@ class LikedTableModel(QAbstractTableModel):
             if column == self.COL_DURATION:
                 return song.duration_text
             if column == self.COL_LOCAL:
-                return "✓" if song.id in self._downloaded else ""
+                # 由 DownloadStatusDelegate 绘制进度环 / ✓
+                return ""
             return None
 
         if role == Qt.ItemDataRole.BackgroundRole and playing:
@@ -218,6 +262,9 @@ class LikedTableModel(QAbstractTableModel):
                 parts.append(f"{song.fee_label}：可能要会员才能听完整版")
             if song.id in self._downloaded and self._downloaded_dir:
                 parts.append(f"已下载到 {self._downloaded_dir}")
+            percent = self._progress.get(int(song.id))
+            if percent is not None:
+                parts.append(f"正在下载 {percent:.0f}%")
             if playing:
                 parts.append("正在暂停" if self._paused else "正在播放")
             return "\n".join(parts)
@@ -389,6 +436,9 @@ class LikedPage(BasePage):
         header.setSectionResizeMode(LikedTableModel.COL_LOCAL, header.ResizeMode.Fixed)
         self.table.setItemDelegateForColumn(
             LikedTableModel.COL_INDEX, PlayMarkerDelegate(self.table)
+        )
+        self.table.setItemDelegateForColumn(
+            LikedTableModel.COL_LOCAL, DownloadStatusDelegate(self.table)
         )
         self.table.setColumnWidth(LikedTableModel.COL_INDEX, 46)
         self.table.setColumnWidth(LikedTableModel.COL_ARTIST, 170)
@@ -609,8 +659,37 @@ class LikedPage(BasePage):
 
     def on_show(self) -> None:
         self._ever_shown = True
+        self._connect_download_signals()
         self._ensure_loaded()
         self._reload_mv()
+
+    def _connect_download_signals(self) -> None:
+        if getattr(self, "_download_signals_connected", False):
+            return
+        page = self.window.pages.get("download")
+        if page is None:
+            return
+        line_signal = getattr(page, "downloadLine", None)
+        if line_signal is not None:
+            line_signal.connect(self._on_download_line)
+        finished_signal = getattr(page, "downloadFinished", None)
+        if finished_signal is not None:
+            finished_signal.connect(self._on_download_finished)
+        self._download_signals_connected = True
+
+    def _on_download_line(self, text: str) -> None:
+        parsed = parse_download_progress(text)
+        if parsed is None:
+            return
+        title, percent = parsed
+        song_id = self.model.song_id_for_title(title)
+        if song_id is not None:
+            self.model.set_progress(song_id, percent)
+
+    def _on_download_finished(self, _code: int) -> None:
+        self.model.clear_progress()
+        if self._songs:
+            self._refresh_downloaded()
 
     def _ensure_loaded(self) -> None:
         if not self.is_logged_in():

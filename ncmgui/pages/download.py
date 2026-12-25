@@ -98,6 +98,11 @@ class DownloadPage(BasePage):
     PAGE_TITLE = "下载"
     PAGE_SUBTITLE = "解析歌曲 ID、专辑 / 歌手 / 歌单链接并下载到本地。需要登录。"
 
+    #: 原始下载输出行（歌单/喜欢页用来显示圆形下载进度）
+    downloadLine = Signal(str)
+    #: 一个下载作业结束（成功或失败）
+    downloadFinished = Signal(int)
+
     # --------------------------------------------------------------- 生命周期
 
     def __init__(self, window) -> None:
@@ -772,6 +777,8 @@ class DownloadPage(BasePage):
             self.downloads.cancel(record.id, "未能启动")
             return
         self._active_runner = runner
+        runner.progress.connect(self.downloadLine.emit)
+        runner.output.connect(self.downloadLine.emit)
         runner.failed.connect(
             lambda message: setattr(self, "_last_download_error", str(message))
         )
@@ -788,6 +795,8 @@ class DownloadPage(BasePage):
         if self._active_record_id == record_id:
             self._active_record_id = ""
             self._active_runner = None
+        if not self._shutting_down:
+            self.downloadFinished.emit(int(code))
         if self._shutting_down:
             return
         pending = self.downloads.next_queued()
