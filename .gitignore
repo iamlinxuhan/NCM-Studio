@@ -54,3 +54,6 @@ signing-key*.pem
 /promo_v2_build.py
 /promo_v2_shots.py
 /promo_v2_music.py
+
+# 本地界面复刻参考图（含账号信息，只用于本机回归，不提交）
+/.reference/

@@ -11,26 +11,30 @@ from dataclasses import replace
 from typing import Sequence
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
+    QPushButton,
     QScrollArea,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from .. import theme
 from ..api import ApiError, AuthRequired
-from ..images import placeholder
+from ..images import placeholder, rounded, tint_colors
 from ..resolver import PLAYLIST_URL, Song
 from ..widgets.card import accent_button, danger_button, ghost_button
 from ..widgets.covercard import CoverGrid
+from ..widgets.netease_list import NetEaseSongModel, NetEaseSongView
 from ..widgets.pager import Pager
-from ..widgets.songtable import SongTableModel, SongTableView
 from ..workers import BackgroundTask
 from .base import BasePage
 
@@ -60,51 +64,103 @@ class CollectionPage(BasePage):
         self._page_size = PLAYLIST_PAGE_SIZE
         self._has_more = False
         self._cover_key = ""
+        self._filter_query = ""
+        self.art = None
+        self._bg_top, self._bg_bottom = tint_colors(None, dark=False)
         super().__init__(window)
 
-    # ---------------------------------------------------------------- 构建
-
     def build(self) -> None:
+        self.setObjectName("CollectionPage")
+        self.content.setContentsMargins(34, 18, 34, 24)
+        self.content.setSpacing(10)
         self.actions = self.window.actions
         self._build_header()
         self._build_tabs()
         self.window.playback.trackChanged.connect(self._on_track_changed)
+        self.window.playback.stateChanged.connect(
+            lambda state: self.model.set_paused(str(state) == "paused")
+        )
         self.window.image_store.imageReady.connect(self._on_image)
+        self.window.covers.coverReady.connect(self._on_cover_ready)
         self.actions.likedChanged.connect(self._refresh_marker)
+        self.actions.likedChanged.connect(self.model.refresh_liked)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        try:
+            gradient = QLinearGradient(0, 0, 0, max(360, min(self.height(), 520)))
+            gradient.setColorAt(0.0, QColor(self._bg_top))
+            gradient.setColorAt(1.0, QColor(self._bg_bottom))
+            painter.fillRect(self.rect(), gradient)
+        finally:
+            painter.end()
+
+    def _set_background(self, pixmap) -> None:
+        self._bg_top, self._bg_bottom = tint_colors(pixmap, dark=theme.is_dark())
+        self.update()
 
     def _build_header(self) -> None:
         header = QWidget()
+        header.setObjectName("CollectionHeader")
         row = QHBoxLayout(header)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(18)
+        row.setContentsMargins(0, 0, 0, 4)
+        row.setSpacing(24)
 
         self.cover = QLabel()
-        self.cover.setFixedSize(168, 168)
+        self.cover.setObjectName("CollectionCover")
+        self.cover.setFixedSize(208, 208)
         self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover.setPixmap(placeholder(168))
+        self.cover.setPixmap(placeholder(208))
         row.addWidget(self.cover)
 
         right = QVBoxLayout()
-        right.setSpacing(6)
+        right.setContentsMargins(0, 8, 0, 0)
+        right.setSpacing(8)
+        self.kind_badge = QLabel("歌单")
+        self.kind_badge.setObjectName("CollectionBadge")
+        self.kind_badge.hide()
         self.title = QLabel("加载中…")
-        self.title.setObjectName("PageTitle")
+        self.title.setObjectName("CollectionTitle")
         self.title.setWordWrap(True)
-        self.meta = QLabel("")
-        self.meta.setObjectName("Hint")
-        self.meta.setWordWrap(True)
-        self.desc = QLabel("")
-        self.desc.setObjectName("Hint")
-        self.desc.setWordWrap(True)
-        self.desc.setMaximumHeight(72)
         right.addWidget(self.title)
-        right.addWidget(self.meta)
+        creator_row = QHBoxLayout()
+        creator_row.setSpacing(8)
+        self.creator_avatar = QLabel()
+        self.creator_avatar.setObjectName("CollectionCreatorAvatar")
+        self.creator_avatar.setFixedSize(28, 28)
+        self.creator_avatar.setPixmap(rounded(placeholder(56), 28, 14))
+        creator_row.addWidget(self.creator_avatar)
+        self.meta = QLabel("")
+        self.meta.setObjectName("CollectionMeta")
+        self.meta.setWordWrap(True)
+        creator_row.addWidget(self.meta, 1)
+        right.addLayout(creator_row)
+        self.desc = QLabel("")
+        self.desc.setObjectName("CollectionDescription")
+        self.desc.setWordWrap(True)
+        self.desc.setMaximumHeight(52)
         right.addWidget(self.desc)
         right.addStretch(1)
 
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
-        self.play_button = accent_button("播放全部", glow=False)
+        self.play_button = accent_button("▶  播放全部", glow=False)
         self.play_button.clicked.connect(self._play_all)
+        self.more_button = ghost_button("…", compact=True)
+        self.more_button.setFixedSize(40, 34)
+        self.more_button.setStyleSheet("QPushButton { font-size: 18px; padding: 0 0 5px 0; }")
+        self.more_button.setToolTip("更多操作")
+        self.more_button.clicked.connect(self._open_more_menu)
+        buttons.addWidget(self.play_button)
+        buttons.addWidget(self.more_button)
+        buttons.addStretch(1)
+        right.addLayout(buttons)
+        row.addLayout(right, 1)
+        self.content.addWidget(header)
+
+        # 保留原有按钮对象给业务方法使用，但不直接占用头部空间。
+        self._legacy_buttons = QWidget(self)
+        self._legacy_buttons.hide()
         self.next_button = ghost_button("下一首播放", compact=True)
         self.next_button.clicked.connect(self._play_next_all)
         self.queue_button = ghost_button("加入队列", compact=True)
@@ -117,14 +173,10 @@ class CollectionPage(BasePage):
         self.edit_button.clicked.connect(self._edit_menu)
         self.delete_button = danger_button("删除歌单")
         self.delete_button.clicked.connect(self._delete_playlist)
-        for button in (self.play_button, self.next_button, self.queue_button,
-                       self.download_button, self.subscribe_button,
-                       self.edit_button, self.delete_button):
-            buttons.addWidget(button)
-        buttons.addStretch(1)
-        right.addLayout(buttons)
-        row.addLayout(right, 1)
-        self.content.addWidget(header)
+        for button in (self.next_button, self.queue_button, self.download_button,
+                       self.subscribe_button, self.edit_button, self.delete_button):
+            button.setParent(self._legacy_buttons)
+            button.hide()
 
         self.status = QLabel("")
         self.status.setObjectName("Hint")
@@ -132,23 +184,76 @@ class CollectionPage(BasePage):
         self.content.addWidget(self.status)
 
     def _build_tabs(self) -> None:
+        self.tab_bar = QWidget()
+        self.tab_bar.setObjectName("CollectionTabBar")
+        tab_layout = QHBoxLayout(self.tab_bar)
+        tab_layout.setContentsMargins(0, 14, 0, 0)
+        tab_layout.setSpacing(24)
+        self.songs_tab_btn = QPushButton("歌曲")
+        self.comments_tab_btn = QPushButton("评论")
+        self.collectors_tab_btn = QPushButton("收藏者")
+        self.albums_tab_btn = QPushButton("专辑")
+        self.songs_tab_btn.setObjectName("TabButton")
+        self.comments_tab_btn.setObjectName("TabButton")
+        self.collectors_tab_btn.setObjectName("TabButton")
+        self.albums_tab_btn.setObjectName("TabButton")
+        for button in (self.songs_tab_btn, self.comments_tab_btn,
+                       self.collectors_tab_btn, self.albums_tab_btn):
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            tab_layout.addWidget(button)
+        self.songs_tab_btn.setChecked(True)
+        self.albums_tab_btn.hide()
+        tab_layout.addStretch(1)
+        self.tab_search = QLineEdit()
+        self.tab_search.setPlaceholderText("搜索歌曲")
+        self.tab_search.setClearButtonEnabled(True)
+        self.tab_search.setFixedWidth(170)
+        self.tab_search.textChanged.connect(self._apply_filter)
+        tab_layout.addWidget(self.tab_search, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.content.addWidget(self.tab_bar)
+
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().hide()
 
         songs_page = QWidget()
         songs_layout = QVBoxLayout(songs_page)
-        songs_layout.setContentsMargins(0, 8, 0, 0)
+        songs_layout.setContentsMargins(0, 2, 0, 0)
         songs_layout.setSpacing(6)
-        self.model = SongTableModel(self)
-        self.table = SongTableView()
+        self.model = NetEaseSongModel(self)
+        self.model.set_liked_provider(lambda song: self.actions.is_liked(song))
+        self.table = NetEaseSongView()
         self.table.setModel(self.model)
         self.table.songActivated.connect(self._play_song)
         self.table.contextMenuRequested.connect(self._show_menu)
+        self.table.likeRequested.connect(self.actions.toggle_like)
+        self.table.set_cover_requester(self._request_cover)
         songs_layout.addWidget(self.table, 1)
         self.pager = Pager()
         self.pager.pageChanged.connect(self._load_song_page)
         songs_layout.addWidget(self.pager)
         self.tabs.addTab(songs_page, "歌曲")
+
+        comments_page = QWidget()
+        comments_layout = QVBoxLayout(comments_page)
+        comments_layout.setContentsMargins(0, 24, 0, 0)
+        comments_hint = QLabel("歌单评论请在网页端查看或从播放条打开歌曲评论。")
+        comments_hint.setObjectName("Hint")
+        comments_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        comments_layout.addWidget(comments_hint)
+        comments_layout.addStretch(1)
+        self.tabs.addTab(comments_page, "评论")
+
+        collectors_page = QWidget()
+        collectors_layout = QVBoxLayout(collectors_page)
+        collectors_layout.setContentsMargins(0, 24, 0, 0)
+        collectors_hint = QLabel("收藏者列表暂未接入。")
+        collectors_hint.setObjectName("Hint")
+        collectors_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        collectors_layout.addWidget(collectors_hint)
+        collectors_layout.addStretch(1)
+        self.tabs.addTab(collectors_page, "收藏者")
 
         self.albums_page = QWidget()
         albums_layout = QVBoxLayout(self.albums_page)
@@ -162,8 +267,66 @@ class CollectionPage(BasePage):
         albums_scroll.setFrameShape(QFrame.Shape.NoFrame)
         albums_scroll.setWidget(self.album_grid)
         albums_layout.addWidget(albums_scroll)
-        # 歌手详情才加这一页；其他类型在 load() 里移除
         self.content.addWidget(self.tabs, 1)
+
+        self.songs_tab_btn.clicked.connect(lambda: self._select_tab(0))
+        self.comments_tab_btn.clicked.connect(lambda: self._select_tab(1))
+        self.collectors_tab_btn.clicked.connect(lambda: self._select_tab(2))
+        self.albums_tab_btn.clicked.connect(lambda: self._select_tab(self.tabs.indexOf(self.albums_page)))
+        self.tabs.currentChanged.connect(self._sync_tab_buttons)
+
+    def _select_tab(self, index: int) -> None:
+        if 0 <= index < self.tabs.count():
+            self.tabs.setCurrentIndex(index)
+            self._sync_tab_buttons(index)
+
+    def _sync_tab_buttons(self, index: int = -1) -> None:
+        if index < 0:
+            index = self.tabs.currentIndex()
+        self.songs_tab_btn.setChecked(index == 0)
+        self.comments_tab_btn.setChecked(index == 1)
+        self.collectors_tab_btn.setChecked(index == 2)
+        self.albums_tab_btn.setChecked(index == self.tabs.indexOf(self.albums_page))
+
+    def _apply_filter(self, text: str) -> None:
+        self._filter_query = (text or "").strip()
+        songs = list(self._songs)
+        if self._filter_query:
+            words = [w for w in self._filter_query.split() if w]
+            songs = [s for s in songs if all(w.lower() in s.search_text.lower() for w in words)]
+        self.model.set_songs(songs)
+        self._refresh_marker()
+
+    def _request_cover(self, song: Song) -> None:
+        if int(getattr(song, "id", 0)) <= 0:
+            return
+        cached = self.window.covers.get(song.id)
+        if cached is not None:
+            self.model.set_cover(song.id, cached)
+        else:
+            self.window.covers.request(song)
+
+    def _on_cover_ready(self, song_id: int, pixmap) -> None:
+        self.model.set_cover(int(song_id), pixmap)
+
+    def _open_more_menu(self) -> None:
+        menu = QMenu(self)
+        menu.addAction("下一首播放", self._play_next_all)
+        menu.addAction("加入队列", self._queue_all)
+        menu.addAction("下载", self._download_all)
+        entity = self._entity
+        if self.kind == "playlist" and entity is not None:
+            if not entity.own and entity.creator_id != self.window.client.uid:
+                menu.addAction("取消收藏" if entity.subscribed else "收藏", self._toggle_subscribe)
+            own = entity.creator_id == self.window.client.uid and not entity.own
+            if own:
+                menu.addAction("编辑", self._edit_menu)
+                menu.addAction("删除歌单", self._delete_playlist)
+        elif self.kind == "album" and entity is not None:
+            menu.addAction("取消收藏" if entity.subscribed else "收藏", self._toggle_subscribe)
+        elif self.kind == "artist" and entity is not None:
+            menu.addAction("取消关注" if entity.followed else "关注", self._toggle_subscribe)
+        menu.exec(self.more_button.mapToGlobal(self.more_button.rect().bottomLeft()))
 
     # ---------------------------------------------------------------- 加载
 
@@ -176,6 +339,12 @@ class CollectionPage(BasePage):
         self._total = 0
         self._has_more = False
         self._entity = None
+        self._filter_query = ""
+        self.art = None
+        self.tab_search.blockSignals(True)
+        self.tab_search.clear()
+        self.tab_search.blockSignals(False)
+        self._select_tab(0)
         self.model.set_songs([])
         self.album_grid.clear()
         self.pager.setVisible(False)
@@ -185,7 +354,8 @@ class CollectionPage(BasePage):
         self.meta.setText("")
         self.desc.setText("")
         self.status.setText("正在加载…")
-        self.cover.setPixmap(placeholder(168))
+        self.cover.setPixmap(placeholder(208))
+        self._set_background(None)
 
         if self._task is not None and self._task.is_running:
             self._task.cancel()
@@ -229,9 +399,10 @@ class CollectionPage(BasePage):
         self._albums = list(data.get("albums") or [])
         self._total = int(data.get("total") or len(self._songs))
         self._has_more = bool(data.get("has_more"))
+        self.songs_tab_btn.setText(f"歌曲 {self._total or len(self._songs)}")
         self.status.setText("")
         self._apply_entity()
-        self.model.set_songs(self._songs)
+        self._apply_filter(self._filter_query)
         self._set_actions_enabled(bool(self._songs))
         self._sync_pager()
         self._refresh_marker()
@@ -297,19 +468,22 @@ class CollectionPage(BasePage):
             self.delete_button.setVisible(False)
         self.meta.setText(meta)
         self._cover_key = f"{self.kind}:{entity.id}"
-        self.cover.setPixmap(placeholder(168))
+        self.cover.setPixmap(placeholder(208))
+        self._set_background(None)
+        self.albums_tab_btn.setVisible(self.kind == "artist")
+        self.songs_tab_btn.setText(f"歌曲 {self._total or len(self._songs)}")
         if url:
             cached = self.window.image_store.get(self._cover_key)
             if cached is not None:
                 self._set_cover(cached)
+                self._set_background(cached)
             else:
                 self.window.image_store.request(self._cover_key, url)
 
     def _set_cover(self, pixmap) -> None:
-        self.cover.setPixmap(
-            pixmap.scaled(168, 168, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                          Qt.TransformationMode.SmoothTransformation)
-        )
+        self.cover.setPixmap(rounded(pixmap, 208, 10))
+        self.art = pixmap
+        self._set_background(pixmap)
 
     def _on_image(self, key: str, pixmap) -> None:
         if key == self._cover_key:
@@ -319,8 +493,11 @@ class CollectionPage(BasePage):
         index = self.tabs.indexOf(self.albums_page)
         if visible and index < 0:
             self.tabs.addTab(self.albums_page, "专辑")
+            self.albums_tab_btn.show()
         elif not visible and index >= 0:
             self.tabs.removeTab(index)
+            self.albums_tab_btn.hide()
+            self._sync_tab_buttons()
 
     def _set_actions_enabled(self, on: bool) -> None:
         for button in (self.play_button, self.next_button, self.queue_button,
@@ -372,7 +549,7 @@ class CollectionPage(BasePage):
             songs, more = result if isinstance(result, tuple) else (result, False)
             self._songs = list(songs)
             self._has_more = bool(more)
-            self.model.set_songs(self._songs)
+            self._apply_filter(self._filter_query)
             self.status.setText("")
             self._sync_pager()
             self._refresh_marker()
@@ -595,7 +772,7 @@ class CollectionPage(BasePage):
         def done(_result) -> None:
             self._songs = [item for item in self._songs if item.id != song.id]
             self._total = max(0, self._total - 1)
-            self.model.set_songs(self._songs)
+            self._apply_filter(self._filter_query)
             self._sync_pager()
             self.window.toast("已从歌单移除")
 

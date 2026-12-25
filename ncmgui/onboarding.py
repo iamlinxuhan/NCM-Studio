@@ -240,7 +240,7 @@ class SetupDialog(QDialog):
         self.theme_combo = QComboBox(self)
         self.theme_combo.addItem("深色", "dark")
         self.theme_combo.addItem("浅色", "light")
-        current_theme = str(self.cfg.get("ui.theme", "dark") or "dark")
+        current_theme = str(self.cfg.get("ui.theme", "light") or "light")
         self.theme_combo.setCurrentIndex(0 if current_theme != "light" else 1)
         theme_row.addWidget(self.theme_combo, 1)
         layout.addLayout(theme_row)

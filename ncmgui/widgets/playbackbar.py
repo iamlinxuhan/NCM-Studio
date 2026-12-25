@@ -85,7 +85,7 @@ class SeekSlider(QSlider):
         super().mousePressEvent(event)
 
 
-def _speaker_pixmap(volume: int) -> QPixmap:
+def _speaker_pixmap(volume: int, color: QColor | None = None) -> QPixmap:
     """画一个喇叭图标，避免依赖 emoji 字体（彩色 emoji 改不了颜色和大小）。
 
     0 是带叉的静音图标，1–49 一道声波，50 以上两道。
@@ -99,7 +99,7 @@ def _speaker_pixmap(volume: int) -> QPixmap:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.scale(2.0, 2.0)
 
-        color = QColor(theme.TEXT if volume > 0 else theme.TEXT_DIM)
+        color = QColor(color) if color is not None else QColor(theme.TEXT if volume > 0 else theme.TEXT_DIM)
         painter.setPen(
             QPen(
                 color,
@@ -554,19 +554,8 @@ def _comment_icon(text: str = "", enabled: bool = True) -> QIcon:
 
 
 def _disabled_tint() -> QColor:
-    """禁用图标用的颜色。
-
-    自绘 pixmap 交给平台样式去淡化并不靠谱：Breeze 会把 40×40 的图标淡到
-    只剩一层影子，浅色主题下几乎看不见形状。这里自己把正文色和底色按
-    55 : 45 混一档 —— 一眼能看出「灰了」，但轮廓仍然清楚，两个主题都成立。
-    """
-    tint = QColor(theme.TEXT)
-    base = QColor(theme.PANEL)
-    return QColor(
-        round(tint.red() * 0.55 + base.red() * 0.45),
-        round(tint.green() * 0.55 + base.green() * 0.45),
-        round(tint.blue() * 0.55 + base.blue() * 0.45),
-    )
+    """禁用图标用的颜色：使用主题的中性灰，避免平台再次淡化后变黑。"""
+    return QColor(theme.TEXT_MUTE)
 
 
 def _transport_icon(kind: str) -> QIcon:

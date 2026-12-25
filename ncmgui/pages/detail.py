@@ -54,6 +54,7 @@ class DetailHost(QWidget):
         self.crumb.setObjectName("Hint")
         bar_layout.addWidget(self.back_button)
         bar_layout.addWidget(self.crumb, 1)
+        bar.hide()
         layout.addWidget(bar)
 
         self.stack = QStackedWidget()

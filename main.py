@@ -44,7 +44,9 @@ from ncmgui import updater  # noqa: E402
 from ncmgui.config import Config, config_dir, default_music_dir  # noqa: E402
 from ncmgui.lyrics import TimedLine, Word  # noqa: E402
 from ncmgui.resources import ICON_PATH  # noqa: E402
-from ncmgui.window import MainWindow  # noqa: E402
+from ncmgui.window import MainWindow as BusinessWindow  # noqa: E402
+from ncmgui.redesigned_window import RedesignedMainWindow  # noqa: E402
+MainWindow = RedesignedMainWindow
 
 
 def _instance_socket_name() -> str:
@@ -896,6 +898,9 @@ def _screenshot(window: MainWindow, target: str) -> int:
     if window.isMaximized():
         window.showNormal()
     window.resize(1180, 820)
+    discover = window.pages.get("discover")
+    if discover is not None:
+        discover.set_demo()
     local = window.pages.get("local")
     if local is not None:
         local.set_demo(_demo_songs(), str(default_music_dir()))
@@ -949,6 +954,7 @@ def _screenshot(window: MainWindow, target: str) -> int:
     window.playback_bar.set_demo(
         songs[0], position=66.7, duration=222.0, volume=70, mode="loop"
     )
+    window.playback_bar.now_playing.set_cover(cover)
     window.open_player_page(queue=False)
     QApplication.processEvents()
     image = window.grab()
@@ -1047,7 +1053,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config()
     # 主窗口构造时会写配置，所以「是不是第一次运行」必须现在判断
     first_run = not Path(cfg.path).exists()
-    theme.apply_theme(app, cfg.get("ui.theme", "dark"))
+    theme.apply_theme(app, cfg.get("ui.theme", "light"))
 
     # 同一份配置、曲库和播放器只允许一个实例使用：两个实例同时写 SQLite、
     # 写配置或下载同一批文件会互相覆盖。自检/截图可以并行，不参与抢锁。

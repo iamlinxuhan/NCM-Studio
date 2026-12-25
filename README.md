@@ -709,7 +709,7 @@ NCMGUI_BUNDLE_NCMCTL=1 NCMGUI_BUNDLE_MPV=1 \
   pyinstaller ncm-studio.spec --noconfirm
 
 # Windows 安装包（可选，需要 Inno Setup 6；上面的便携版必须先打出来）
-iscc /DAppVersion=4.8.3 packaging\ncm-studio.iss
+iscc /DAppVersion=4.9.0 packaging\ncm-studio.iss
 
 # macOS：单文件，不随包 mpv
 NCMGUI_BUNDLE_NCMCTL=1 pyinstaller ncm-studio.spec --noconfirm
@@ -804,8 +804,9 @@ scripts/
   fetch_mpv.py         收集 mpv 到 vendor/mpv/（Linux 走 apt + ldd，Windows 走钉死的 .7z）
   release_sign.py      离线生成发布密钥、给 SHA256SUMS 签名并转正草稿 Release
   winget_manifests.py  生成 winget 清单（已停用，仅本地查看）
-  make_icon.py         生成图标（纯几何绘制，不依赖字体）
+  make_icon.py         从源图导出图标 PNG/ICO（不依赖字体）
 packaging/
+  ncm-studio-source.png 裁剪后的图标源图
   ncm-studio.png/.ico  图标，已入库（免得构建期还要装 Pillow）
   ncm-studio.desktop   Linux 桌面项
   AppRun               AppImage 入口

@@ -1,7 +1,7 @@
 ; NCM Studio 的 Windows 安装包（Inno Setup 6）。
 ;
 ; 构建（CI 与本地相同）：
-;   iscc /DAppVersion=4.8.3 packaging\ncm-studio.iss
+;   iscc /DAppVersion=4.9.0 packaging\ncm-studio.iss
 ;
 ; 产物：dist\ncm-studio-windows-x86_64-setup.exe
 ;

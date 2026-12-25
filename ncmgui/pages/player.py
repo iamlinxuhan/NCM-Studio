@@ -17,12 +17,13 @@ from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QModelIndex,
+    QPointF,
     QPropertyAnimation,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QPixmap
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListView,
     QMenu,
+    QPushButton,
     QScrollArea,
     QSplitter,
     QVBoxLayout,
@@ -49,6 +51,7 @@ from ..playback import (
 )
 from ..resolver import Song
 from ..widgets.card import Card, ghost_button
+from ..widgets.redesigned_playbackbar import ImmersivePlaybackBar
 from ..widgets.lyricline import LyricLineWidget
 from ..widgets.vinyl import VinylWidget
 from .base import BasePage
@@ -199,6 +202,32 @@ class QueueListView(QListView):
             self.reorderRequested.emit(source, target)
 
 
+class _CollapseButton(QPushButton):
+    """圆形收起按钮；箭头用 QPainter 画在正中，避免字体基线偏移。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__("", parent)
+        self.setObjectName("PlayerBack")
+        self.setFixedSize(38, 38)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("收起播放页")
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(QColor("#ffffff"), 2.0, Qt.PenStyle.SolidLine,
+                       Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            cx = self.width() / 2.0
+            cy = self.height() / 2.0
+            painter.drawLine(QPointF(cx - 6.0, cy - 2.5), QPointF(cx, cy + 3.5))
+            painter.drawLine(QPointF(cx, cy + 3.5), QPointF(cx + 6.0, cy - 2.5))
+        finally:
+            painter.end()
+
+
 class PlayerPage(BasePage):
     """内容区的播放页（不是导航页）。"""
 
@@ -241,6 +270,7 @@ class PlayerPage(BasePage):
         self._split_timer.setInterval(400)
         self._split_timer.timeout.connect(self._persist_split)
         self._placeholder = images.placeholder(330)
+        self._bg_top, self._bg_bottom = images.tint_colors(None, dark=True)
         self._cover_id: int | None = None
 
         self._build_ui()
@@ -252,105 +282,130 @@ class PlayerPage(BasePage):
     # ---------------------------------------------------------------- 构建
 
     def _build_ui(self) -> None:
-        self.content.setContentsMargins(24, 16, 24, 18)
-        self.content.setSpacing(12)
+        """构建参考网易云的全窗口沉浸播放布局。"""
+        self.setObjectName("PlayerPage")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.content.setContentsMargins(0, 0, 0, 0)
+        self.content.setSpacing(0)
 
-        top = QHBoxLayout()
-        top.setSpacing(10)
-        self.back_btn = ghost_button("‹  返回", compact=True)
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(30, 20, 30, 0)
+        toolbar.setSpacing(10)
+        self.back_btn = _CollapseButton()
         self.back_btn.clicked.connect(self.backRequested.emit)
-        self.state_label = QLabel("未在播放")
-        self.state_label.setObjectName("Hint")
-        # 音质放在顶部：进度与时间由底部常驻播放条统一负责，播放页不再重复一套
+        toolbar.addWidget(self.back_btn)
+        toolbar.addStretch(1)
+        self.state_label = QLabel("正在播放")
+        self.state_label.setObjectName("PlayerState")
         self.level_label = QLabel("")
-        self.level_label.setObjectName("Hint")
-        self.lyric_btn = ghost_button("歌词", compact=True)
-        self.lyric_btn.clicked.connect(self.open_lyric_menu)
-        self.tools_btn = ghost_button("音频工具", compact=True)
-        self.tools_btn.clicked.connect(self.open_tools)
-        self.queue_btn = ghost_button("播放队列", compact=True)
-        self.queue_btn.setCheckable(True)
-        self.queue_btn.clicked.connect(self.toggle_queue)
-        top.addWidget(self.back_btn)
-        top.addStretch(1)
-        top.addWidget(self.state_label)
-        top.addSpacing(8)
-        top.addWidget(self.level_label)
-        top.addWidget(self.lyric_btn)
-        top.addWidget(self.tools_btn)
-        top.addWidget(self.queue_btn)
-        self.content.addLayout(top)
+        self.level_label.setObjectName("PlayerQuality")
+        toolbar.addWidget(self.state_label)
+        toolbar.addWidget(self.level_label)
+        self.content.addLayout(toolbar)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setObjectName("ImmersivePlayer")
         self.splitter.setChildrenCollapsible(False)
-        self.splitter.setHandleWidth(2)
+        self.splitter.setHandleWidth(0)
 
-        # 左：黑胶
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(0)
+        stage = QWidget()
+        stage.setObjectName("VinylStage")
+        stage_layout = QVBoxLayout(stage)
+        stage_layout.setContentsMargins(24, 4, 0, 10)
+        stage_layout.setSpacing(0)
         self.vinyl = VinylWidget()
+        self.vinyl.setObjectName("Vinyl")
+        self.vinyl.setMinimumSize(360, 360)
         self.vinyl.set_art(self._placeholder)
-        left_layout.addWidget(self.vinyl, 1)
-        self.splitter.addWidget(left)
+        stage_layout.addWidget(self.vinyl, 1)
+        self.splitter.addWidget(stage)
 
-        # 中：歌曲信息 + 歌词
-        center = QWidget()
-        center_layout = QVBoxLayout(center)
-        center_layout.setContentsMargins(8, 4, 8, 0)
-        center_layout.setSpacing(4)
+        details = QWidget()
+        details.setObjectName("PlayerDetails")
+        details_layout = QVBoxLayout(details)
+        details_layout.setContentsMargins(26, 12, 36, 14)
+        details_layout.setSpacing(8)
 
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
         self.title_label = QLabel("未在播放")
         self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setObjectName("PlayerTitle")
         self.title_label.setWordWrap(True)
+        title_row.addWidget(self.title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.vip_label = QLabel("VIP")
+        self.vip_label.setObjectName("VipBadge")
+        self.vip_label.setVisible(False)
+        title_row.addWidget(self.vip_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        details_layout.addLayout(title_row)
+
         self.artist_label = QLabel("")
         self.artist_label.setTextFormat(Qt.TextFormat.PlainText)
         self.artist_label.setObjectName("PlayerArtist")
-        # 合作曲的歌手名单可能很长（五六个名字用逗号串起来）。不换行的话，
-        # QLabel 的最小宽度会按整行文字算，把中间的歌词列撑到几百像素，
-        # QSplitter 只好把左边黑胶压到最小宽度，唱片被裁掉半个
         self.artist_label.setWordWrap(True)
-        center_layout.addWidget(self.title_label)
-        center_layout.addWidget(self.artist_label)
-        center_layout.addSpacing(6)
+        details_layout.addWidget(self.artist_label)
+        self.stage_meta = QLabel("选择一首歌开始播放")
+        self.stage_meta.setObjectName("PlayerMeta")
+        self.stage_meta.setWordWrap(True)
+        details_layout.addWidget(self.stage_meta)
+
+        tabs_row = QHBoxLayout()
+        tabs_row.setContentsMargins(0, 8, 0, 2)
+        tabs_row.setSpacing(8)
+        self.lyric_btn = QPushButton("歌词")
+        self.lyric_btn.setObjectName("PlayerPill")
+        self.lyric_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lyric_btn.clicked.connect(self.open_lyric_menu)
+        self.tools_btn = QPushButton("音频工具")
+        self.tools_btn.setObjectName("PlayerPill")
+        self.tools_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tools_btn.clicked.connect(self.open_tools)
+        self.queue_btn = QPushButton("播放队列")
+        self.queue_btn.setObjectName("PlayerPill")
+        self.queue_btn.setCheckable(True)
+        self.queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.queue_btn.clicked.connect(self.toggle_queue)
+        tabs_row.addWidget(self.lyric_btn)
+        tabs_row.addWidget(self.tools_btn)
+        tabs_row.addWidget(self.queue_btn)
+        tabs_row.addStretch(1)
+        details_layout.addLayout(tabs_row)
 
         self.lyric_scroll = QScrollArea()
         self.lyric_scroll.setObjectName("LyricsArea")
         self.lyric_scroll.setWidgetResizable(True)
         self.lyric_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.lyric_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
+        self.lyric_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.lyric_scroll.viewport().installEventFilter(self)
         self.lyric_scroll.verticalScrollBar().actionTriggered.connect(
             lambda _action: self._pause_follow()
         )
-
         self.lyric_body = QWidget()
         self.lyric_body.setObjectName("LyricsBody")
         self.lyric_layout = QVBoxLayout(self.lyric_body)
-        self.lyric_layout.setContentsMargins(10, 12, 10, 24)
-        self.lyric_layout.setSpacing(10)
+        self.lyric_layout.setContentsMargins(0, 26, 0, 26)
+        self.lyric_layout.setSpacing(14)
         self.lyric_layout.addStretch(1)
         self.lyric_scroll.setWidget(self.lyric_body)
-        center_layout.addWidget(self.lyric_scroll, 1)
-        self.splitter.addWidget(center)
+        details_layout.addWidget(self.lyric_scroll, 1)
+        self.splitter.addWidget(details)
 
-        # 右：队列卡片
-        self.queue_card = Card()
-        self.queue_card.setMinimumWidth(240)
+        self.queue_card = QFrame()
+        self.queue_card.setObjectName("QueueDrawer")
+        self.queue_card.setMinimumWidth(270)
+        queue_layout = QVBoxLayout(self.queue_card)
+        queue_layout.setContentsMargins(16, 16, 16, 16)
+        queue_layout.setSpacing(8)
         queue_head = QHBoxLayout()
-        queue_title = QLabel("播放队列")
-        queue_title.setObjectName("CardTitle")
+        queue_title = QLabel("接下来播放")
+        queue_title.setObjectName("QueueDrawerTitle")
         self.queue_count = QLabel("")
-        self.queue_count.setObjectName("Hint")
+        self.queue_count.setObjectName("PlayerMeta")
         queue_head.addWidget(queue_title)
         queue_head.addStretch(1)
         queue_head.addWidget(self.queue_count)
-        self.queue_card.add(queue_head)
-
+        queue_layout.addLayout(queue_head)
         self.queue_model = QueueModel(self)
         self.queue_view = QueueListView()
         self.queue_view.setObjectName("QueueList")
@@ -361,18 +416,33 @@ class PlayerPage(BasePage):
         self.queue_view.clicked.connect(self._on_queue_clicked)
         self.queue_view.reorderRequested.connect(self._on_queue_reordered)
         self.queue_view.contextRequested.connect(self._show_queue_menu)
-        self.queue_card.add(self.queue_view, 1)
+        queue_layout.addWidget(self.queue_view, 1)
         self.queue_card.setVisible(False)
         self.splitter.addWidget(self.queue_card)
-
-        self._apply_stretch(self.DEFAULT_SPLIT[0])
+        self._apply_stretch(0.42)
         self.splitter.setStretchFactor(2, 0)
-        self.splitter.setSizes([360, 620, 280])
-        # 只记黑胶 : 歌词的比例；队列面板的宽度不持久化，收起后重新打开
-        # 仍按当前比例分配前两块
+        self.splitter.setSizes([460, 680, 280])
         self.splitter.splitterMoved.connect(self._on_split_moved)
         self.content.addWidget(self.splitter, 1)
+
+        self.immersive_bar = ImmersivePlaybackBar(self.window, self)
+        self.content.addWidget(self.immersive_bar)
         self._refresh_meta()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        try:
+            gradient = QLinearGradient(0, 0, self.width(), self.height())
+            gradient.setColorAt(0.0, QColor(self._bg_top))
+            gradient.setColorAt(0.56, QColor(self._bg_bottom))
+            gradient.setColorAt(1.0, QColor(self._bg_bottom).darker(115))
+            painter.fillRect(self.rect(), gradient)
+        finally:
+            painter.end()
+
+    def _set_background(self, pixmap: QPixmap | None) -> None:
+        self._bg_top, self._bg_bottom = images.tint_colors(pixmap, dark=True)
+        self.update()
 
     def _connect(self) -> None:
         self.playback.trackChanged.connect(self._on_track_changed)
@@ -392,6 +462,7 @@ class PlayerPage(BasePage):
         cached = self.covers.get(self._cover_id) if self._cover_id is not None else None
         if cached is None:
             self.vinyl.set_art(self._placeholder)
+            self._set_background(self._placeholder)
 
     # ---------------------------------------------------------------- 播放态
 
@@ -403,7 +474,10 @@ class PlayerPage(BasePage):
             self._cover_id = None
             self.title_label.setText("未在播放")
             self.artist_label.setText("")
+            self.vip_label.setVisible(False)
+            self.stage_meta.setText("选择一首歌开始播放")
             self.vinyl.set_art(self._placeholder)
+            self._set_background(self._placeholder)
             self._clear_lyrics("点一首歌，这里会显示歌词。")
             if not self._demo_mode:
                 self.lyrics_service.request(None)
@@ -413,10 +487,17 @@ class PlayerPage(BasePage):
         self._cover_id = int(song.id)
         self.title_label.setText(song.name or "未知曲目")
         self.artist_label.setText(", ".join(song.artists) or "未知歌手")
+        fee = getattr(song, "fee_label", "") or ""
+        self.vip_label.setText(fee or "VIP")
+        self.vip_label.setVisible(bool(fee))
+        album = getattr(song, "album", "") or "未知专辑"
+        artists = ", ".join(song.artists) or "未知歌手"
+        self.stage_meta.setText(f"专辑：{album}    歌手：{artists}")
         self._refresh_meta()
 
         cached = self.covers.get(self._cover_id)
         self.vinyl.set_art(cached if cached is not None else self._placeholder)
+        self._set_background(cached if cached is not None else self._placeholder)
         if cached is None:
             self.covers.request(song)
 
@@ -450,6 +531,7 @@ class PlayerPage(BasePage):
         if self._cover_id is None or int(song_id) != self._cover_id:
             return
         self.vinyl.set_art(pixmap)
+        self._set_background(pixmap)
 
     # ------------------------------------------------------------ 播放位置
 
@@ -511,6 +593,15 @@ class PlayerPage(BasePage):
             self._clear_lyrics(placeholder or "暂无歌词")
             return
         self._build_lyrics(parsed.lines)
+
+    def refresh_lyrics_theme(self) -> None:
+        """主题 token 改变后立即重绘已排版的歌词行，避免旧颜色缓存。"""
+        if hasattr(self, "lyric_body"):
+            self.lyric_body.update()
+        for original, translation in getattr(self, "_lyric_rows", ()):
+            original.update()
+            if translation is not None:
+                translation.update()
 
     def _clear_lyrics(self, placeholder: str = "") -> None:
         self._word_timer.stop()
@@ -916,6 +1007,7 @@ class PlayerPage(BasePage):
         self._on_track_changed(song)
         if cover is not None:
             self.vinyl.set_art(cover)
+            self._set_background(cover)
         self._build_lyrics(lines)
         self._on_state_changed(STATE_PLAYING)
         # 截图不等 450ms 的唱臂动画，否则会拍到停在半路的样子
@@ -924,6 +1016,13 @@ class PlayerPage(BasePage):
         if queue:
             self.queue_model.set_songs(queue, song.id)
             self.queue_count.setText(f"共 {len(queue)} 首")
+        duration = float(song.duration) / 1000.0 if getattr(song, "duration", 0) else 0.0
+        self.immersive_bar.set_demo(
+            song, position=position, duration=duration,
+            volume=self.playback.volume, mode=self.playback.mode,
+        )
+        if cover is not None:
+            self.immersive_bar.now_playing.set_cover(cover)
 
     def on_show(self) -> None:
         self.set_queue_visible(self._queue_visible)

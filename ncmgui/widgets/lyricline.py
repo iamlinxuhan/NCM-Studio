@@ -222,19 +222,14 @@ class LyricLineWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         origin = QPointF(PAD_X, PAD_Y)
 
-        if self._current and not self._words:
-            base_color = QColor(theme.CYAN)
-        elif self._current:
-            base_color = QColor(theme.LYRIC_UNSUNG)
-        else:
-            base_color = QColor(theme.TEXT_DIM)
-
-        painter.setPen(base_color)
-        painter.setFont(self._font)
-        self._layout.draw(painter, origin)
-
         if self._current and self._words:
+            # 逐字幕布：未唱/已唱两层分别按遮罩合成，避免白字从红字抗锯齿边缘透出。
             self._paint_curtain(painter, origin)
+        else:
+            base_color = QColor(theme.CYAN) if self._current else QColor(theme.TEXT_DIM)
+            painter.setPen(base_color)
+            painter.setFont(self._font)
+            self._layout.draw(painter, origin)
         painter.end()
 
     def _paint_curtain(self, painter: QPainter, origin: QPointF) -> None:
@@ -260,6 +255,19 @@ class LyricLineWidget(QWidget):
         layer.setPen(QColor(theme.LYRIC_SUNG))
         layer.setFont(font)
         layout.draw(layer, origin)
+
+        base = QImage(
+            image.size(),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        base.setDevicePixelRatio(dpr)
+        base.fill(Qt.GlobalColor.transparent)
+        unsung = QPainter(base)
+        unsung.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        unsung.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        unsung.setPen(QColor(theme.LYRIC_UNSUNG))
+        unsung.setFont(font)
+        layout.draw(unsung, origin)
 
         visual_index, curtain_x = self._curtain()
         band = max(10.0, font.pixelSize() * float(theme.LYRIC_CURTAIN_BAND))
@@ -305,4 +313,13 @@ class LyricLineWidget(QWidget):
         )
         layer.drawImage(0, 0, mask)
         layer.end()
+
+        # 未唱层按遮罩的反向裁掉已唱区域，两层不重叠，边缘不会出现白边。
+        unsung.setCompositionMode(
+            QPainter.CompositionMode.CompositionMode_DestinationOut
+        )
+        unsung.drawImage(0, 0, mask)
+        unsung.end()
+
+        painter.drawImage(0, 0, base)
         painter.drawImage(0, 0, image)

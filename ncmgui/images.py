@@ -141,6 +141,54 @@ def _read_local_artwork(path: str) -> bytes | None:
         return None
 
 
+def tint_colors(pixmap: QPixmap | None, *, dark: bool = True) -> tuple[QColor, QColor]:
+    """从封面提取一组低饱和背景色，用于歌单详情和沉浸播放页的渐变。
+
+    取小图平均色并压低亮度，避免背景抢过封面和文字。传入空图时返回中性色，
+    调用方不需要再判断。
+    """
+    if pixmap is None or pixmap.isNull():
+        return (QColor("#302224"), QColor("#151112")) if dark else (
+            QColor("#f3eeee"), QColor("#f6f6f7")
+        )
+    small = pixmap.scaled(
+        16, 16, Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    ).toImage()
+    total_r = total_g = total_b = count = 0
+    for y in range(small.height()):
+        for x in range(small.width()):
+            color = small.pixelColor(x, y)
+            if color.alpha() < 30:
+                continue
+            total_r += color.red()
+            total_g += color.green()
+            total_b += color.blue()
+            count += 1
+    if not count:
+        return (QColor("#302224"), QColor("#151112")) if dark else (
+            QColor("#f3eeee"), QColor("#f6f6f7")
+        )
+    avg = QColor(total_r // count, total_g // count, total_b // count)
+
+    def mix(a: QColor, b: QColor, ratio: float) -> QColor:
+        ratio = max(0.0, min(1.0, float(ratio)))
+        return QColor(
+            round(a.red() * (1 - ratio) + b.red() * ratio),
+            round(a.green() * (1 - ratio) + b.green() * ratio),
+            round(a.blue() * (1 - ratio) + b.blue() * ratio),
+        )
+
+    if dark:
+        # 背景保持深色，但带有封面的色相；顶部亮一点、底部沉下去。
+        top = mix(QColor("#181416"), avg, 0.48)
+        bottom = mix(QColor("#0b0a0c"), avg, 0.18)
+        return top, bottom
+    top = mix(QColor(theme.BG), avg, 0.18)
+    bottom = QColor(theme.BG)
+    return top, bottom
+
+
 def placeholder(size: int = 160) -> QPixmap:
     """没有封面时用的渐变方块，中间一个音符。
 

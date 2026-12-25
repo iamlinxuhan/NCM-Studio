@@ -48,8 +48,8 @@ class BasePage(QWidget):
 
         inner = QWidget()
         self.content = QVBoxLayout(inner)
-        self.content.setContentsMargins(26, 22, 26, 26)
-        self.content.setSpacing(16)
+        self.content.setContentsMargins(32, 28, 32, 30)
+        self.content.setSpacing(18)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
