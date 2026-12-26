@@ -215,6 +215,24 @@ def default_ncm_dir() -> Path:
     return default_music_dir().with_name("ncm-decoded")
 
 
+def playlist_download_dir(playlist_name: str, *, liked: bool,
+                          base: str | os.PathLike[str] | None = None) -> Path:
+    """歌单的下载目录。
+
+    「我喜欢的音乐」落到下载根目录（默认 ``~/音乐/NCM-Studio``）；其他歌单
+    落到 ``<根目录>/其他歌单/<歌单名称>``。名称里的路径分隔符等非法字符替换成
+    下划线，避免生成目录时越出根目录或失败。
+    """
+    root = Path(base).expanduser() if base else default_music_dir()
+    if liked:
+        return root
+    name = str(playlist_name or "").strip() or "未命名歌单"
+    bad = '/\\:*?"<>|'
+    safe = "".join("_" if (ch in bad or ord(ch) < 32) else ch for ch in name)
+    safe = safe.strip().strip(".")
+    return root / "其他歌单" / (safe or "未命名歌单")
+
+
 def _defaults() -> dict[str, Any]:
     return {
         # 空字符串表示「使用 ncmctl 自身默认值」，即不附加对应全局参数

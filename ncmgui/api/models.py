@@ -89,6 +89,7 @@ class Playlist:
     subscribed: bool = False
     special_type: int = 0
     update_time: int = 0
+    create_time: int = 0
 
     @property
     def own(self) -> bool:
@@ -398,6 +399,7 @@ def playlist_from_api(item: dict | None) -> Playlist:
         subscribed=bool(item.get("subscribed")),
         special_type=_int(item.get("specialType")),
         update_time=_int(item.get("updateTime")),
+        create_time=_int(item.get("createTime")),
     )
 
 

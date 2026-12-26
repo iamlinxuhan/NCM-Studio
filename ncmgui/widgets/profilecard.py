@@ -20,6 +20,8 @@ class ProfileCard(QFrame):
         self._logged_in = False
         self._avatar_key = ""
         self._avatar_size = 38 if compact else 76
+        self._full_name = "未登录"
+        self._full_meta = "点击登录网易云账号"
         self.setObjectName("ProfileCard")
         self.setProperty("compact", "true" if compact else "false")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -80,11 +82,9 @@ class ProfileCard(QFrame):
                 meta += " · VIP"
         else:
             name, meta = "未登录", "点击登录网易云账号"
-        if self.compact:
-            name = self.name.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 140)
-            meta = self.meta.fontMetrics().elidedText(meta, Qt.TextElideMode.ElideRight, 140)
-        self.name.setText(name)
-        self.meta.setText(meta)
+        self._full_name = name
+        self._full_meta = meta
+        self._apply_text()
         if not self.compact:
             signature = str(self._profile.get("signature") or "").strip()
             self.extra.setText(signature)
@@ -103,6 +103,31 @@ class ProfileCard(QFrame):
         else:
             self._avatar_key = ""
             self.avatar.setPixmap(self._placeholder(name))
+
+    def _apply_text(self) -> None:
+        name, meta = self._full_name, self._full_meta
+        self.name.setText(name)
+        self.meta.setText(meta)
+        self.name.setToolTip(self._full_name)
+        self.meta.setToolTip(self._full_meta)
+        if self.compact:
+            # 顶栏紧凑卡按完整昵称/UID 自动撑开，不做省略号截断
+            margin, spacing = 10, 10
+            metrics_name = self.name.fontMetrics()
+            metrics_meta = self.meta.fontMetrics()
+            text_width = max(
+                metrics_name.horizontalAdvance(self._full_name),
+                metrics_meta.horizontalAdvance(self._full_meta),
+            )
+            target = max(180, min(420, margin * 2 + self._avatar_size + spacing + text_width + 8))
+            if self.width() != target:
+                self.setFixedWidth(target)
+        self.updateGeometry()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if getattr(self, "_full_name", None) is not None:
+            self._apply_text()
 
     def _set_avatar(self, pixmap: QPixmap) -> None:
         self.avatar.setPixmap(rounded(pixmap, self._avatar_size, self._avatar_size / 2))

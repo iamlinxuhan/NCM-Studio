@@ -225,7 +225,7 @@ def _self_test(window: MainWindow) -> int:
             headers = [model.headerData(i, Qt.Orientation.Horizontal) for i in range(model.columnCount())]
             if len(headers) != 6:
                 problems.append(f"红心歌单表格应为 6 列，实际 {len(headers)} 列：{headers}")
-            elif headers[:3] != ["#", "歌名", "歌手"]:
+            elif headers[:3] != ["#", "标题", "专辑"]:
                 problems.append(f"红心歌单表头不对：{headers}")
         if getattr(liked, "_player", None) is not None:
             problems.append("自检时不该启动播放器")

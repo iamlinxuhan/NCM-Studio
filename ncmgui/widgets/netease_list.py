@@ -201,7 +201,8 @@ class NetEaseSongModel(QAbstractTableModel):
             if col == self.COL_ALBUM:
                 return song.album or "—"
             if col == self.COL_LIKE:
-                return "♥" if self.is_liked(song) else "♡"
+                # 由 HeartDelegate 自绘心形，避免选中行被 selection-color 染黑
+                return ""
             if col == self.COL_EXTRA:
                 # 由 DownloadStatusDelegate 绘制进度环 / ✓
                 return ""
@@ -314,6 +315,53 @@ class _TitleDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class HeartDelegate(QStyledItemDelegate):
+    """喜欢列：自绘红色实心 / 灰色描边心形，选中行也保持正确颜色。"""
+
+    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
+        super().paint(painter, option, index)
+        model = index.model()
+        source_model = model
+        source_index = index
+        if isinstance(model, QSortFilterProxyModel):
+            source_index = model.mapToSource(index)
+            source_model = model.sourceModel()
+        song_at = getattr(source_model, "song_at", None)
+        if not callable(song_at):
+            return
+        song = song_at(source_index.row())
+        if song is None:
+            return
+        try:
+            liked = bool(source_model.is_liked(song))
+        except Exception:
+            liked = False
+        rect = option.rect
+        cx, cy = rect.center().x() + 0.5, rect.center().y() + 0.5
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(cx - 7.0, cy - 7.0)
+        painter.scale(0.7, 0.7)
+        path = QPainterPath(QPointF(10.0, 16.4))
+        path.cubicTo(QPointF(8.6, 15.1), QPointF(3.4, 11.7), QPointF(3.4, 7.7))
+        path.cubicTo(QPointF(3.4, 5.0), QPointF(5.4, 3.3), QPointF(7.5, 3.3))
+        path.cubicTo(QPointF(8.8, 3.3), QPointF(9.7, 4.1), QPointF(10.0, 4.8))
+        path.cubicTo(QPointF(10.3, 4.1), QPointF(11.2, 3.3), QPointF(12.5, 3.3))
+        path.cubicTo(QPointF(14.6, 3.3), QPointF(16.6, 5.0), QPointF(16.6, 7.7))
+        path.cubicTo(QPointF(16.6, 11.7), QPointF(11.4, 15.1), QPointF(10.0, 16.4))
+        if liked:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(HEART_COLOR))
+            painter.drawPath(path)
+        else:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(theme.TEXT_MUTE), 2.4,
+                                Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                                Qt.PenJoinStyle.RoundJoin))
+            painter.drawPath(path)
+        painter.restore()
+
+
 class DownloadStatusDelegate(QStyledItemDelegate):
     """「本地」列：下载中画圆形进度环，完成后画绿色 ✓。"""
 
@@ -385,6 +433,7 @@ class NetEaseSongView(QTableView):
         self._cover_requester: Callable[[Song], None] | None = None
         self.verticalScrollBar().valueChanged.connect(self._request_visible_covers)
         self.setItemDelegateForColumn(NetEaseSongModel.COL_TITLE, _TitleDelegate(self))
+        self.setItemDelegateForColumn(NetEaseSongModel.COL_LIKE, HeartDelegate(self))
         self.setItemDelegateForColumn(NetEaseSongModel.COL_EXTRA, DownloadStatusDelegate(self))
 
     def setModel(self, model) -> None:  # noqa: N802

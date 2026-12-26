@@ -233,17 +233,13 @@ class RedesignedMainWindow(BusinessWindow):
         for key in ("advanced", "account", "settings"):
             add(key)
 
-        self.created_section = QWidget()
-        self.created_layout = QVBoxLayout(self.created_section)
-        self.created_layout.setContentsMargins(0, 0, 0, 0)
-        self.created_layout.setSpacing(0)
+        self.created_section = self._make_playlist_section("创建的歌单")
+        self.created_layout = self.created_section._body_layout
         self.created_section.hide()
         nav_layout.addWidget(self.created_section)
 
-        self.collected_section = QWidget()
-        self.collected_layout = QVBoxLayout(self.collected_section)
-        self.collected_layout.setContentsMargins(0, 0, 0, 0)
-        self.collected_layout.setSpacing(0)
+        self.collected_section = self._make_playlist_section("收藏的歌单")
+        self.collected_layout = self.collected_section._body_layout
         self.collected_section.hide()
         nav_layout.addWidget(self.collected_section)
 
@@ -397,12 +393,46 @@ class RedesignedMainWindow(BusinessWindow):
         layout.addWidget(settings)
 
         self.profile_card = ProfileCard(self, compact=True)
-        self.profile_card.setFixedWidth(156)
         self.profile_card.clicked.connect(lambda: self.show_page("me"))
         layout.addWidget(self.profile_card)
         return bar
 
     # ------------------------------------------------------------ 侧边栏歌单
+
+    def _make_playlist_section(self, title: str) -> QWidget:
+        """创建一个可折叠的侧边栏歌单分组（标题按钮 + 列表内容）。"""
+        section = QWidget()
+        layout = QVBoxLayout(section)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        header = QPushButton(title)
+        header.setObjectName("SidebarSectionHeader")
+        header.setCursor(Qt.CursorShape.PointingHandCursor)
+        header.setFlat(True)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        layout.addWidget(header)
+        layout.addWidget(body)
+        section._header = header          # type: ignore[attr-defined]
+        section._body = body              # type: ignore[attr-defined]
+        section._body_layout = body_layout  # type: ignore[attr-defined]
+        section._title = title            # type: ignore[attr-defined]
+        section._count = 0                # type: ignore[attr-defined]
+        section._expanded = True          # type: ignore[attr-defined]
+        header.clicked.connect(lambda _checked=False, sec=section: self._toggle_playlist_section(sec))
+        return section
+
+    def _refresh_playlist_section_header(self, section) -> None:
+        arrow = "▾" if section._expanded else "▸"  # type: ignore[attr-defined]
+        section._header.setText(  # type: ignore[attr-defined]
+            f"{section._title} {section._count}  {arrow}")  # type: ignore[attr-defined]
+
+    def _toggle_playlist_section(self, section) -> None:
+        section._expanded = not section._expanded  # type: ignore[attr-defined]
+        section._body.setVisible(section._expanded)  # type: ignore[attr-defined]
+        self._refresh_playlist_section_header(section)
 
     def _show_initial_page(self) -> None:
         super()._show_initial_page()
@@ -426,24 +456,26 @@ class RedesignedMainWindow(BusinessWindow):
         uid = getattr(self.client, "uid", 0) or 0
         created = [p for p in playlists if getattr(p, "creator_id", 0) == uid and not getattr(p, "subscribed", False)]
         collected = [p for p in playlists if p not in created]
-        for section, layout, title, items in (
-            (self.created_section, self.created_layout, "创建的歌单", created[:6]),
-            (self.collected_section, self.collected_layout, "收藏的歌单", collected[:4]),
+        for section, title, items in (
+            (self.created_section, "创建的歌单", created),
+            (self.collected_section, "收藏的歌单", collected),
         ):
+            layout = section._body_layout
             while layout.count():
                 item = layout.takeAt(0)
                 if item.widget() is not None:
                     item.widget().deleteLater()
+            section._title = title
+            section._count = len(items)
+            self._refresh_playlist_section_header(section)
             if not items:
                 section.hide()
                 continue
-            label = QLabel(f"{title} {len(items)}")
-            label.setObjectName("NavSectionTitle")
-            layout.addWidget(label)
             for playlist in items:
                 row = _SidebarPlaylistRow(self, playlist)
                 row.clicked.connect(lambda playlist_id: self.open_detail("playlist", int(playlist_id)))
                 layout.addWidget(row)
+            section._body.setVisible(section._expanded)
             section.show()
 
     # ------------------------------------------------------------ 导航与顶部栏

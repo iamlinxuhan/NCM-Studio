@@ -51,6 +51,7 @@ PLACEHOLDER = (
 MODE_PREVIEW = "preview"
 MODE_DOWNLOAD = "download"
 MODE_LIKED = "liked"
+MODE_DIRECT = "direct"
 
 #: 抓歌词时的并发路数。每首要起一个 ncmctl 子进程，开太多只是让接口先限流我们；
 #: 这个环节本来就只有几秒到几十秒，不值得为它把并发拉满。
@@ -121,7 +122,8 @@ class DownloadPage(BasePage):
         self._last_download_error = ""
         self._shutting_down = False
         #: 排队任务的封面/歌词上下文（只在本次进程内有效）
-        self._pending_context: dict[str, tuple[list[Song] | None, list[str] | None]] = {}
+        #: record.id -> (songs, intro, output_dir)
+        self._pending_context: dict[str, tuple[list[Song] | None, list[str] | None, str]] = {}
         # DownloadPage 还未完成 QWidget 初始化，不能把 self 当 QObject 父对象
         self.downloads = DownloadManager()
         super().__init__(window)
@@ -414,6 +416,39 @@ class DownloadPage(BasePage):
         if merged:
             self.targets.setPlainText("\n".join(merged))
 
+    def direct_download(self, targets: Sequence[str], *, output: str | Path | None = None,
+                        label: str = "") -> bool:
+        """直接从歌单 / 喜欢 / 历史等页面开始下载，不切换到下载页。
+
+        解析、查重、提交作业与歌词封面后处理都仍在下载页完成；只是不把页面
+        切过来，也不把目标塞进输入框。``output`` 指定本次的输出目录（歌单按
+        规则分目录时用），不传则沿用下载页设置。
+        """
+        cleaned = [str(t or "").strip() for t in targets if str(t or "").strip()]
+        if not cleaned:
+            return False
+        if not self.require_login("下载"):
+            return False
+        if self._task is not None and self._task.is_running:
+            self.toast("上一次解析还没结束，请稍候")
+            return False
+        out = Path(output).expanduser() if output else Path(self._output_dir()).expanduser()
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.warn(f"无法创建下载目录：{exc}")
+            return False
+
+        def work(resolver: Resolver) -> Plan:
+            plan = resolver.plan(cleaned, out)
+            if label:
+                plan.label = label
+            return plan
+
+        busy = f"正在读取「{label}」…" if label else "正在解析下载目标…"
+        self._start_task(work, busy, MODE_DIRECT)
+        return True
+
     def _on_targets_changed(self) -> None:
         count = len(ncmctl.parse_targets(self.targets.toPlainText()))
         self.target_count.setText(
@@ -523,7 +558,7 @@ class DownloadPage(BasePage):
         self._plan = plan
         self._show_plan(plan)
 
-        if mode == MODE_DOWNLOAD:
+        if mode in (MODE_DOWNLOAD, MODE_DIRECT):
             # 计划里存着产生它的原始目标，关掉查重时下载仍旧用它们（见 _execute_plan）
             self._execute_plan(plan, list(plan.sources))
         elif mode == MODE_LIKED:
@@ -677,6 +712,7 @@ class DownloadPage(BasePage):
             title,
             intro=self._intro_for(plan, songs),
             songs=songs,
+            output=str(plan.output),
         )
 
     @staticmethod
@@ -712,6 +748,7 @@ class DownloadPage(BasePage):
         title: str,
         intro: list[str] | None = None,
         songs: list[Song] | None = None,
+        output: str | None = None,
     ) -> None:
         """提交下载作业。
 
@@ -721,18 +758,20 @@ class DownloadPage(BasePage):
             （歌词要靠 ``song.base`` 才知道该写到哪个文件上）。跳过查重时拿不到，
             就两样都不做。
         """
+        output_dir = str(Path(output).expanduser()) if output else self._output_dir()
         argv = ncmctl.build_download(
             targets,
             level=combo_data(self.level, "lossless"),
-            output=self._output_dir(),
+            output=output_dir,
             parallel=self.parallel.value(),
             strict=self.strict.isChecked(),
             opts=self.opts(),
         )
         record = self.downloads.add(
-            title, argv, targets=targets, output=self._output_dir()
+            title, argv, targets=targets, output=output_dir
         )
-        self._pending_context[record.id] = (list(songs) if songs else None, intro)
+        self._pending_context[record.id] = (
+            list(songs) if songs else None, intro, output_dir)
         if self._active_record_id:
             self.toast(f"已排队：{title}（当前任务结束后开始）")
             return
@@ -746,13 +785,14 @@ class DownloadPage(BasePage):
             return
         if record.status == STATUS_CANCELLED:
             return
-        songs, intro = self._pending_context.pop(record.id, (None, None))
+        songs, intro, output = self._pending_context.pop(
+            record.id, (None, None, ""))
         if not self.downloads.start(record.id):
             return
         self._active_record_id = record.id
         self._last_download_error = ""
 
-        post = self._post_hook(songs)
+        post = self._post_hook(songs, output or str(getattr(record, "output", "") or ""))
 
         def on_finish(panel, code: int) -> None:
             # 用面板的 jobFinished 而不是 runner.finished：窗口提交作业时会在
@@ -809,7 +849,7 @@ class DownloadPage(BasePage):
         if runner is not None and runner.is_running:
             runner.stop(grace_ms=600)
 
-    def _post_hook(self, songs: list[Song] | None):
+    def _post_hook(self, songs: list[Song] | None, output: str | None = None):
         """造一个「下载结束后补封面和歌词」的回调；都不需要时返回 ``None``。"""
         lyric_mode = combo_data(self.lyric, lyrics.MODE_LRC)
         cover_mode = combo_data(self.cover, covers.MODE_FILE)
@@ -821,7 +861,7 @@ class DownloadPage(BasePage):
             (song.base, images.upgrade_url(song.pic_url)) for song in songs
         ]
         lyric_pairs = [(song.base, song.id) for song in songs]
-        output = self._output_dir()
+        output = output or self._output_dir()
 
         def hook(panel, code: int) -> None:
             if code != 0:

@@ -155,21 +155,28 @@ def tint_colors(pixmap: QPixmap | None, *, dark: bool = True) -> tuple[QColor, Q
         16, 16, Qt.AspectRatioMode.IgnoreAspectRatio,
         Qt.TransformationMode.SmoothTransformation,
     ).toImage()
-    total_r = total_g = total_b = count = 0
+    pixels = []
+    bright_pixels = []
     for y in range(small.height()):
         for x in range(small.width()):
             color = small.pixelColor(x, y)
             if color.alpha() < 30:
                 continue
-            total_r += color.red()
-            total_g += color.green()
-            total_b += color.blue()
-            count += 1
-    if not count:
+            pixels.append(color)
+            if color.lightness() >= 72:
+                bright_pixels.append(color)
+    if not pixels:
         return (QColor("#302224"), QColor("#151112")) if dark else (
             QColor("#f3eeee"), QColor("#f6f6f7")
         )
-    avg = QColor(total_r // count, total_g // count, total_b // count)
+    # 优先用封面里较亮的区域取色：官方详情页背景是浅色封面主色，
+    # 直接平均整张图会被大片黑色/深色压暗，最后混出脏灰。
+    sample = bright_pixels or pixels
+    avg = QColor(
+        sum(c.red() for c in sample) // len(sample),
+        sum(c.green() for c in sample) // len(sample),
+        sum(c.blue() for c in sample) // len(sample),
+    )
 
     def mix(a: QColor, b: QColor, ratio: float) -> QColor:
         ratio = max(0.0, min(1.0, float(ratio)))
@@ -184,7 +191,17 @@ def tint_colors(pixmap: QPixmap | None, *, dark: bool = True) -> tuple[QColor, Q
         top = mix(QColor("#181416"), avg, 0.48)
         bottom = mix(QColor("#0b0a0c"), avg, 0.18)
         return top, bottom
-    top = mix(QColor(theme.BG), avg, 0.18)
+
+    # 亮色详情页：保留封面的色相，但把亮度固定到接近白色的高亮阶，
+    # 避免深色封面把整个页面拖灰。
+    hue = avg.hslHue()
+    if hue < 0:
+        hue = 0
+    saturation = avg.hslSaturation()
+    # 官方详情页的浅色背景就是封面主色的高明度版本：
+    # 保留封面色相和足够饱和度，只把亮度抬到浅色区间。
+    saturation = max(40, min(132, round(saturation * 0.86)))
+    top = QColor.fromHsl(hue, saturation, 228)
     bottom = QColor(theme.BG)
     return top, bottom
 

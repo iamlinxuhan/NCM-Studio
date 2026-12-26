@@ -120,6 +120,11 @@ class HistoryPage(BasePage):
         self.clear_btn.clicked.connect(self._clear)
         row.addWidget(self.clear_btn)
 
+        self.download_btn = ghost_button("下载", compact=True)
+        self.download_btn.setToolTip("直接下载当前列表里的网易云歌曲到下载目录")
+        self.download_btn.clicked.connect(self._download_all)
+        row.addWidget(self.download_btn)
+
         self.play_all_btn = accent_button("播放全部", glow=False)
         self.play_all_btn.setMinimumHeight(34)
         self.play_all_btn.clicked.connect(self._play_all)
@@ -285,6 +290,7 @@ class HistoryPage(BasePage):
                 "没有匹配的记录。" if searching else "还没有播放记录。"
             )
         self.play_all_btn.setEnabled(bool(self._entries))
+        self.download_btn.setEnabled(bool(self._playable()))
         self.clear_btn.setEnabled(total > 0)
         self._sync_marker()
 
@@ -332,6 +338,33 @@ class HistoryPage(BasePage):
         self.actions.play_all([song for _entry, song in pairs])
         if skipped:
             self.toast(f"已跳过 {skipped} 首无法播放的记录")
+
+    def _download_all(self) -> None:
+        """把当前历史里的网易云歌曲直接送去下载（不跳下载页）。"""
+        pairs = self._playable()
+        songs = [
+            song for entry, song in pairs
+            if int(getattr(song, "id", 0) or 0) > 0
+            and getattr(entry, "source", "") != "local"
+        ]
+        if not songs:
+            self.warn("当前列表里没有可以下载的网易云歌曲。")
+            return
+        page = self.window.pages.get("download")
+        direct = getattr(page, "direct_download", None)
+        if not callable(direct):
+            if page is None:
+                return
+            self.window.show_page("download")
+            hook = getattr(page, "add_targets", None)
+            if callable(hook):
+                hook([str(song.id) for song in songs])
+            return
+        output = str(self.cfg.get("download.output", "") or "").strip() or None
+        if direct([str(song.id) for song in songs], output=output,
+                  label="最近播放"):
+            self.status_label.setText(f"已开始下载 {len(songs)} 首到 {output or '下载目录'}")
+            self.toast(f"已开始下载 {len(songs)} 首")
 
     def _sync_marker(self) -> None:
         current = self.playback.current

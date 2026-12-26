@@ -28,7 +28,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import theme
+from .. import config, theme
+from ..config import playlist_download_dir
 from ..api import ApiError, AuthRequired
 from ..images import placeholder, rounded, tint_colors
 from ..lyrics import index_audio
@@ -95,7 +96,7 @@ class CollectionPage(BasePage):
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         try:
-            gradient = QLinearGradient(0, 0, 0, max(360, min(self.height(), 520)))
+            gradient = QLinearGradient(0, 0, 0, min(self.height(), 390))
             gradient.setColorAt(0.0, QColor(self._bg_top))
             gradient.setColorAt(1.0, QColor(self._bg_bottom))
             painter.fillRect(self.rect(), gradient)
@@ -153,12 +154,16 @@ class CollectionPage(BasePage):
         buttons.setSpacing(8)
         self.play_button = accent_button("▶  播放全部", glow=False)
         self.play_button.clicked.connect(self._play_all)
+        self.header_download_button = ghost_button("下载", compact=True)
+        self.header_download_button.setToolTip("直接下载到本地，无需跳转到下载页")
+        self.header_download_button.clicked.connect(self._download_all)
         self.more_button = ghost_button("…", compact=True)
         self.more_button.setFixedSize(40, 34)
         self.more_button.setStyleSheet("QPushButton { font-size: 18px; padding: 0 0 5px 0; }")
         self.more_button.setToolTip("更多操作")
         self.more_button.clicked.connect(self._open_more_menu)
         buttons.addWidget(self.play_button)
+        buttons.addWidget(self.header_download_button)
         buttons.addWidget(self.more_button)
         buttons.addStretch(1)
         right.addLayout(buttons)
@@ -549,8 +554,8 @@ class CollectionPage(BasePage):
             self._sync_tab_buttons()
 
     def _set_actions_enabled(self, on: bool) -> None:
-        for button in (self.play_button, self.next_button, self.queue_button,
-                       self.download_button):
+        for button in (self.play_button, self.header_download_button,
+                       self.next_button, self.queue_button, self.download_button):
             button.setEnabled(on)
         self.subscribe_button.setEnabled(on and self.window.is_logged_in())
         self.edit_button.setEnabled(on)
@@ -633,17 +638,67 @@ class CollectionPage(BasePage):
         if self._songs:
             self.actions.add_queue_many(self._songs)
 
+    def _is_liked_playlist(self) -> bool:
+        """判断当前歌单是不是「我喜欢的音乐」。"""
+        if self.kind != "playlist":
+            return False
+        entity = self._entity
+        if entity is None:
+            return False
+        if getattr(entity, "special_type", 0) == 5:
+            return True
+        uid = int(getattr(self.window.client, "uid", 0) or 0)
+        if uid and int(getattr(entity, "id", 0) or 0) == uid:
+            return True
+        name = (getattr(entity, "name", "") or "").strip()
+        if name == "我喜欢的音乐":
+            return True
+        creator_id = int(getattr(entity, "creator_id", 0) or 0)
+        return bool(uid and creator_id == uid and name.endswith("喜欢的音乐"))
+
     def _download_all(self) -> None:
+        """直接开始下载整个歌单/专辑/歌手，不切换到「下载」页。"""
+        page = self.window.pages.get("download")
+        if page is None:
+            return
+        direct = getattr(page, "direct_download", None)
+        if not callable(direct):
+            if self.kind == "playlist":
+                self.actions.download_url(PLAYLIST_URL.format(self.item_id))
+            elif self.kind == "album":
+                self.actions.download_url(
+                    f"https://music.163.com/album?id={self.item_id}"
+                )
+            elif self.kind == "artist":
+                self.actions.download_url(
+                    f"https://music.163.com/artist?id={self.item_id}"
+                )
+            return
+        entity = self._entity
+        name = (getattr(entity, "name", "") or "").strip()
+        base = str(self.cfg.get("download.output", "") or "").strip() or None
         if self.kind == "playlist":
-            self.actions.download_url(PLAYLIST_URL.format(self.item_id))
+            url = PLAYLIST_URL.format(self.item_id)
+            label = name or "歌单"
+            target = playlist_download_dir(
+                label, liked=self._is_liked_playlist(), base=base)
+            if direct([url], output=target, label=label):
+                self.status.setText(f"开始下载到 {target}")
+                self.toast(f"已开始下载「{label}」")
         elif self.kind == "album":
-            self.actions.download_url(
-                f"https://music.163.com/album?id={self.item_id}"
-            )
+            label = name or "专辑"
+            target = Path(base).expanduser() if base else config.default_music_dir()
+            if direct([f"https://music.163.com/album?id={self.item_id}"],
+                      output=target, label=label):
+                self.status.setText(f"开始下载到 {target}")
+                self.toast(f"已开始下载「{label}」")
         elif self.kind == "artist":
-            self.actions.download_url(
-                f"https://music.163.com/artist?id={self.item_id}"
-            )
+            label = name or "歌手"
+            target = Path(base).expanduser() if base else config.default_music_dir()
+            if direct([f"https://music.163.com/artist?id={self.item_id}"],
+                      output=target, label=label):
+                self.status.setText(f"开始下载到 {target}")
+                self.toast(f"已开始下载「{label}」")
 
     def _load_all_then(self, callback) -> None:
         client = self.window.client

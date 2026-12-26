@@ -142,6 +142,8 @@ QPushButton#NavCompact { text-align: left; padding: 5px 13px; margin: 1px 8px; b
 QPushButton#NavCompact:hover { background: $PANEL_HI; color: $TEXT; }
 QPushButton#NavCompact:checked { background: $CYAN; color: #ffffff; font-weight: 600; }
 QLabel#NavSectionTitle { color: $TEXT_MUTE; font-size: 10px; padding: 7px 17px 1px 17px; }
+QPushButton#SidebarSectionHeader { text-align: left; background: transparent; border: none; color: $TEXT_MUTE; font-size: 10px; padding: 7px 17px 1px 17px; }
+QPushButton#SidebarSectionHeader:hover { color: $TEXT_DIM; }
 QScrollArea#NavScroll, QWidget#NavList { background: transparent; border: none; }
 QWidget#NavSeparatorHolder { background: transparent; }
 QFrame#NavSeparator { background: $BORDER; border: none; }

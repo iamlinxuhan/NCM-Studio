@@ -17,6 +17,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from datetime import datetime
+
 from PySide6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
@@ -24,7 +26,7 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
 )
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -33,6 +35,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
+    QPushButton,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -44,14 +48,20 @@ from PySide6.QtWidgets import (
 from .. import localmusic, ncmctl, player, theme
 from ..api.models import Mv
 from ..config import default_video_dir
+from ..images import placeholder, rounded, tint_colors
 from ..library import favorites
 from ..lyrics import AUDIO_SUFFIXES, index_audio
 from ..mvdownload import download_all
 from ..playback import STATE_PLAYING
 from ..resolver import Song
-from ..widgets.card import ghost_button
+from ..widgets.card import accent_button, ghost_button
 from ..widgets.form import combo_data, set_combo_data
-from ..widgets.netease_list import DownloadStatusDelegate, parse_download_progress
+from ..widgets.netease_list import (
+    DownloadStatusDelegate,
+    NetEaseSongModel,
+    NetEaseSongView,
+    parse_download_progress,
+)
 from ..widgets.playmarker import PlayMarkerDelegate
 from ..workers import BackgroundTask
 from .base import BasePage
@@ -316,20 +326,26 @@ class LikedFilterProxy(QSortFilterProxyModel):
 # --------------------------------------------------------------------------- #
 
 class LikedPage(BasePage):
-    PAGE_TITLE = "我的喜欢"
-    PAGE_SUBTITLE = (
-        "喜欢的歌曲与 MV。歌曲点一首即可流播，已下载的直接播本地文件；"
-        "MV 双击在应用内播放。"
-    )
+    PAGE_TITLE = ""
+    PAGE_SUBTITLE = ""
 
     #: 表格自己滚动，不能再套 QScrollArea
     SCROLLABLE = False
     TRAILING_STRETCH = False
 
     def build(self) -> None:
+        self.setObjectName("CollectionPage")
+        self.content.setContentsMargins(34, 18, 34, 24)
+        self.content.setSpacing(10)
+
         self._songs: list[Song] = []
         self._local_index: dict[str, list[Path]] = {}
         self._downloaded_dir = ""
+        self._playlist = None
+        self._profile: dict = {}
+        self._cover_key = "liked:cover"
+        self._avatar_key = "liked:avatar"
+        self._bg_top, self._bg_bottom = tint_colors(None, dark=False)
 
         self._load_generation = 0
         self._load_task: BackgroundTask | None = None
@@ -337,6 +353,7 @@ class LikedPage(BasePage):
         self._download_watch: QTimer | None = None
 
         self.playback = self.window.playback
+        self.actions = self.window.actions
 
         # MV 标签页的状态
         self._mv_items: list[Mv] = []
@@ -345,21 +362,20 @@ class LikedPage(BasePage):
         self._mv_url_task: BackgroundTask | None = None
         self._mv_download_task: BackgroundTask | None = None
 
-        # 标题由 BasePage 统一加（PAGE_TITLE 非空），这里不再重复
-        self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self._build_music_tab()
-        self._build_mv_tab()
-        self.content.addWidget(self.tabs, 1)
-
-        self.playback.trackChanged.connect(self._on_track_changed)
-        self.playback.stateChanged.connect(self._on_state_changed)
-        self.level_combo.currentIndexChanged.connect(self._on_level_changed)
-
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(180)
         self._search_timer.timeout.connect(self._apply_search)
+
+        self._build_hidden_controls()
+        self._build_header()
+        self._build_tabs()
+
+        self.playback.trackChanged.connect(self._on_track_changed)
+        self.playback.stateChanged.connect(self._on_state_changed)
+        self.level_combo.currentIndexChanged.connect(self._on_level_changed)
+        self.window.image_store.imageReady.connect(self._on_image)
+        self.window.covers.coverReady.connect(self._on_cover_ready)
 
         if self.is_logged_in():
             self.status_label.setText("点「刷新」或切换到本页后加载红心歌单。")
@@ -368,116 +384,341 @@ class LikedPage(BasePage):
 
     # ---------------------------------------------------------------- 构建
 
+    def _build_hidden_controls(self) -> None:
+        """保留旧控件的属性（代码和自动化仍在用），界面上改由菜单/头部承载。"""
+        self.level_combo = QComboBox()
+        for label, value in ncmctl.DOWNLOAD_LEVELS:
+            self.level_combo.addItem(label, value)
+        set_combo_data(self.level_combo, self._liked_level())
+        self.level_combo.hide()
+
+        self.refresh_btn = ghost_button("刷新", compact=True)
+        self.refresh_btn.clicked.connect(self._reload)
+        self.refresh_btn.hide()
+
+        self.local_btn = ghost_button("本地音乐…", compact=True)
+        self.local_btn.clicked.connect(self._pick_local)
+        self.local_btn.hide()
+
+        self.local_dir_btn = ghost_button("播放下载目录", compact=True)
+        self.local_dir_btn.clicked.connect(self._play_download_dir)
+        self.local_dir_btn.hide()
+
+    def _build_header(self) -> None:
+        header = QWidget()
+        header.setObjectName("CollectionHeader")
+        row = QHBoxLayout(header)
+        row.setContentsMargins(0, 0, 0, 4)
+        row.setSpacing(24)
+
+        self.cover = QLabel()
+        self.cover.setObjectName("CollectionCover")
+        self.cover.setFixedSize(208, 208)
+        self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cover.setPixmap(placeholder(208))
+        row.addWidget(self.cover)
+
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 8, 0, 0)
+        right.setSpacing(8)
+        self.title_label = QLabel("我喜欢的音乐")
+        self.title_label.setObjectName("CollectionTitle")
+        self.title_label.setWordWrap(True)
+        right.addWidget(self.title_label)
+
+        creator_row = QHBoxLayout()
+        creator_row.setSpacing(8)
+        self.creator_avatar = QLabel()
+        self.creator_avatar.setObjectName("CollectionCreatorAvatar")
+        self.creator_avatar.setFixedSize(28, 28)
+        self.creator_avatar.setPixmap(rounded(placeholder(56), 28, 14))
+        creator_row.addWidget(self.creator_avatar)
+        self.meta_label = QLabel("")
+        self.meta_label.setObjectName("CollectionMeta")
+        self.meta_label.setWordWrap(True)
+        creator_row.addWidget(self.meta_label, 1)
+        right.addLayout(creator_row)
+
+        self.desc = QLabel("")
+        self.desc.setObjectName("CollectionDescription")
+        self.desc.setWordWrap(True)
+        self.desc.setMaximumHeight(52)
+        self.desc.hide()
+        right.addWidget(self.desc)
+        right.addStretch(1)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.play_button = accent_button("▶  播放全部", glow=False)
+        self.play_button.clicked.connect(self._play_all_liked)
+        self.download_btn = ghost_button("下载", compact=True)
+        self.download_btn.setToolTip(
+            "按「下载」页的设置直接下载缺少的红心歌曲到下载目录；"
+            "下载完成一首就标一个 ✓。")
+        self.download_btn.clicked.connect(self._download_all)
+        self.more_button = ghost_button("…", compact=True)
+        self.more_button.setFixedSize(40, 34)
+        self.more_button.setStyleSheet(
+            "QPushButton { font-size: 18px; padding: 0 0 5px 0; }")
+        self.more_button.setToolTip("更多操作")
+        self.more_button.clicked.connect(self._open_more_menu)
+        buttons.addWidget(self.play_button)
+        buttons.addWidget(self.download_btn)
+        buttons.addWidget(self.more_button)
+        buttons.addStretch(1)
+        right.addLayout(buttons)
+
+        row.addLayout(right, 1)
+        self.content.addWidget(header)
+
+    def _build_tabs(self) -> None:
+        self.tab_bar = QWidget()
+        self.tab_bar.setObjectName("CollectionTabBar")
+        tab_layout = QHBoxLayout(self.tab_bar)
+        tab_layout.setContentsMargins(0, 14, 0, 0)
+        tab_layout.setSpacing(24)
+
+        self.songs_tab_btn = QPushButton("歌曲")
+        self.comments_tab_btn = QPushButton("评论")
+        self.collectors_tab_btn = QPushButton("收藏者")
+        self.mv_tab_btn = QPushButton("MV")
+        for btn in (self.songs_tab_btn, self.comments_tab_btn,
+                    self.collectors_tab_btn, self.mv_tab_btn):
+            btn.setObjectName("TabButton")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            tab_layout.addWidget(btn)
+        self.songs_tab_btn.setChecked(True)
+
+        tab_layout.addStretch(1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索歌曲")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedWidth(210)
+        self.search.textChanged.connect(lambda _text: self._search_timer.start())
+        tab_layout.addWidget(self.search, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.content.addWidget(self.tab_bar)
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().hide()
+        self._build_music_tab()
+        self._build_placeholder_tab(
+            "歌曲评论请在「评论」页查看，或从播放条打开歌曲评论。")
+        self._build_placeholder_tab("收藏者列表暂未接入。")
+        self._build_mv_tab()
+        self.content.addWidget(self.tabs, 1)
+
+        self.songs_tab_btn.clicked.connect(lambda: self._select_tab(0))
+        self.comments_tab_btn.clicked.connect(lambda: self._select_tab(1))
+        self.collectors_tab_btn.clicked.connect(lambda: self._select_tab(2))
+        self.mv_tab_btn.clicked.connect(lambda: self._select_tab(3))
+        self.tabs.currentChanged.connect(self._sync_tab_buttons)
+
+    def _build_placeholder_tab(self, text: str) -> None:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 24, 0, 0)
+        hint = QLabel(text)
+        hint.setObjectName("Hint")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(hint)
+        layout.addStretch(1)
+        self.tabs.addTab(page, "评论")
+
+    def _select_tab(self, index: int) -> None:
+        if 0 <= index < self.tabs.count():
+            self.tabs.setCurrentIndex(index)
+            self._sync_tab_buttons(index)
+
+    def _sync_tab_buttons(self, index: int = -1) -> None:
+        if index < 0:
+            index = self.tabs.currentIndex()
+        self.songs_tab_btn.setChecked(index == 0)
+        self.comments_tab_btn.setChecked(index == 1)
+        self.collectors_tab_btn.setChecked(index == 2)
+        self.mv_tab_btn.setChecked(index == 3)
+
     def _build_music_tab(self) -> None:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(6)
         self._music_layout = layout
-        self._build_toolbar()
         self._build_table()
-        self.tabs.addTab(page, "音乐")
-
-    def _build_toolbar(self) -> None:
-        bar = QWidget()
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
-
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索歌名 / 歌手 / 专辑")
-        self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(lambda _text: self._search_timer.start())
-        layout.addWidget(self.search, 1)
-
-        # 红心页保留自己的档位：从这一页开始的队列按它取链，发现、搜索等
-        # 页面则统一用「设置 → 在线音质」。留空表示跟随全局设置。
-        self.level_combo = QComboBox()
-        for label, value in ncmctl.DOWNLOAD_LEVELS:
-            self.level_combo.addItem(label, value)
-        set_combo_data(self.level_combo, self._liked_level())
-        self.level_combo.setToolTip(
-            "红心页专属音质：只影响从本页开始的播放。发现、搜索等页面用"
-            "「设置 → 在线音质」。改动对下一首生效。"
-        )
-        layout.addWidget(self.level_combo)
-
-        self.refresh_btn = ghost_button("刷新")
-        self.refresh_btn.clicked.connect(self._reload)
-        layout.addWidget(self.refresh_btn)
-
-        self._music_layout.addWidget(bar)
+        self.tabs.addTab(page, "歌曲")
 
     def _build_table(self) -> None:
-        self.model = LikedTableModel(self)
-        self.proxy = LikedFilterProxy(self)
-        self.proxy.setSourceModel(self.model)
-
-        self.table = QTableView()
-        self.table.setModel(self.proxy)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSortingEnabled(False)
-        self.table.setShowGrid(False)
-        self.table.setWordWrap(False)
-        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(32)
-        self.table.clicked.connect(self._on_clicked)
-
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(LikedTableModel.COL_INDEX, header.ResizeMode.Fixed)
-        header.setSectionResizeMode(LikedTableModel.COL_NAME, header.ResizeMode.Stretch)
-        header.setSectionResizeMode(LikedTableModel.COL_ARTIST, header.ResizeMode.Interactive)
-        header.setSectionResizeMode(LikedTableModel.COL_ALBUM, header.ResizeMode.Interactive)
-        header.setSectionResizeMode(LikedTableModel.COL_DURATION, header.ResizeMode.Fixed)
-        header.setSectionResizeMode(LikedTableModel.COL_LOCAL, header.ResizeMode.Fixed)
-        self.table.setItemDelegateForColumn(
-            LikedTableModel.COL_INDEX, PlayMarkerDelegate(self.table)
-        )
-        self.table.setItemDelegateForColumn(
-            LikedTableModel.COL_LOCAL, DownloadStatusDelegate(self.table)
-        )
-        self.table.setColumnWidth(LikedTableModel.COL_INDEX, 46)
-        self.table.setColumnWidth(LikedTableModel.COL_ARTIST, 170)
-        self.table.setColumnWidth(LikedTableModel.COL_ALBUM, 190)
-        self.table.setColumnWidth(LikedTableModel.COL_DURATION, 66)
-        self.table.setColumnWidth(LikedTableModel.COL_LOCAL, 56)
-
+        self.model = NetEaseSongModel(self)
+        self.model.set_liked_provider(lambda song: self.actions.is_liked(song))
+        self.table = NetEaseSongView()
+        self.table.setModel(self.model)
+        self.table.clicked.connect(self._on_table_clicked)
+        self.table.contextMenuRequested.connect(self._show_song_menu)
+        self.table.likeRequested.connect(self.actions.toggle_like)
+        self.table.set_cover_requester(self._request_cover)
+        self.actions.likedChanged.connect(self.model.refresh_liked)
         self._music_layout.addWidget(self.table, 1)
 
-        # 状态、统计与本地音乐入口放在表格下方：工具栏已经被搜索框占满
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(8)
-
         self.status_label = QLabel("")
         self.status_label.setObjectName("Hint")
         self.status_label.setWordWrap(True)
         self.count_label = QLabel("")
         self.count_label.setObjectName("Hint")
-
-        self.local_btn = ghost_button("本地音乐…", compact=True)
-        self.local_btn.setToolTip("从本地文件播放。文件对话框默认打开程序下载目录。")
-        self.local_btn.clicked.connect(self._pick_local)
-
-        self.local_dir_btn = ghost_button("播放下载目录", compact=True)
-        self.local_dir_btn.setToolTip("把下载目录里的音频全部加入播放队列。")
-        self.local_dir_btn.clicked.connect(self._play_download_dir)
-
-        self.download_btn = ghost_button("下载全部", compact=True)
-        self.download_btn.setToolTip(
-            "按「下载」页的设置下载缺少的红心歌曲；下载完成一首就标一个 ✓。")
-        self.download_btn.clicked.connect(self._download_all)
-
         status_row.addWidget(self.status_label, 1)
         status_row.addWidget(self.count_label)
-        status_row.addWidget(self.download_btn)
-        status_row.addWidget(self.local_btn)
-        status_row.addWidget(self.local_dir_btn)
         self._music_layout.addLayout(status_row)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        try:
+            gradient = QLinearGradient(0, 0, 0, max(360, min(self.height(), 520)))
+            gradient.setColorAt(0.0, QColor(self._bg_top))
+            gradient.setColorAt(1.0, QColor(self._bg_bottom))
+            painter.fillRect(self.rect(), gradient)
+        finally:
+            painter.end()
+
+    def _set_background(self, pixmap) -> None:
+        self._bg_top, self._bg_bottom = tint_colors(pixmap, dark=theme.is_dark())
+        self.update()
+
+    # ---------------------------------------------------------------- 资料区
+
+    def _apply_playlist(self, playlist, profile: dict | None = None) -> None:
+        self._playlist = playlist
+        self._profile = dict(profile or {})
+        self.title_label.setText("我喜欢的音乐")
+        creator = str(getattr(playlist, "creator", "") or "").strip()
+        if not creator:
+            creator = str(self._profile.get("nickname") or "").strip()
+        created = ""
+        ts = int(getattr(playlist, "create_time", 0) or 0)
+        if ts:
+            if ts > 10_000_000_000:
+                ts //= 1000
+            try:
+                created = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") + "创建"
+            except (OSError, OverflowError, ValueError):
+                created = ""
+        meta = " · ".join(part for part in (creator, created) if part)
+        if not meta and getattr(playlist, "track_count", 0):
+            meta = f"{getattr(playlist, 'track_count', 0)} 首"
+        self.meta_label.setText(meta)
+        desc = str(getattr(playlist, "description", "") or "").strip()
+        self.desc.setText(desc)
+        self.desc.setVisible(bool(desc))
+
+        url = str(getattr(playlist, "cover_url", "") or "").strip()
+        self._cover_key = f"playlist:{getattr(playlist, 'id', 0)}"
+        self.cover.setPixmap(placeholder(208))
+        self._set_background(None)
+        if url:
+            cached = self.window.image_store.get(self._cover_key)
+            if cached is not None:
+                self._set_cover(cached)
+            else:
+                self.window.image_store.request(self._cover_key, url)
+
+        avatar = str(self._profile.get("avatarUrl") or "").strip()
+        uid = int(self._profile.get("userId") or getattr(self.window.client, "uid", 0) or 0)
+        self._avatar_key = f"avatar:{uid or avatar}"
+        if avatar:
+            cached = self.window.image_store.get(self._avatar_key)
+            if cached is not None:
+                self.creator_avatar.setPixmap(rounded(cached, 28, 14))
+            else:
+                self.window.image_store.request(self._avatar_key, avatar)
+        else:
+            self.creator_avatar.setPixmap(rounded(placeholder(56), 28, 14))
+
+    def _set_cover(self, pixmap) -> None:
+        self.cover.setPixmap(rounded(pixmap, 208, 10))
+        self._set_background(pixmap)
+
+    def _on_image(self, key: str, pixmap) -> None:
+        if key == self._cover_key and not pixmap.isNull():
+            self._set_cover(pixmap)
+        elif key == self._avatar_key and not pixmap.isNull():
+            self.creator_avatar.setPixmap(rounded(pixmap, 28, 14))
+
+    def _on_cover_ready(self, song_id: int, pixmap) -> None:
+        self.model.set_cover(int(song_id), pixmap)
+
+    def _request_cover(self, song: Song) -> None:
+        if int(getattr(song, "id", 0)) <= 0:
+            return
+        cached = self.window.covers.get(song.id)
+        if cached is not None:
+            self.model.set_cover(song.id, cached)
+        else:
+            self.window.covers.request(song)
+
+    # ---------------------------------------------------------------- 菜单与播放
+
+    def _open_more_menu(self) -> None:
+        menu = QMenu(self)
+        menu.addAction("刷新", self._reload)
+        menu.addAction("本地音乐…", self._pick_local)
+        menu.addAction("播放下载目录", self._play_download_dir)
+        menu.addSeparator()
+        quality = menu.addMenu("红心页音质")
+        current = self._liked_level()
+        for label, value in ncmctl.DOWNLOAD_LEVELS:
+            act = quality.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(str(value) == str(current))
+            act.triggered.connect(lambda _checked=False, v=value: self._set_liked_level(v))
+        menu.exec(self.more_button.mapToGlobal(self.more_button.rect().bottomLeft()))
+
+    def _set_liked_level(self, value: str) -> None:
+        set_combo_data(self.level_combo, value)
+        self._on_level_changed(self.level_combo.currentIndex())
+
+    def _play_all_liked(self) -> None:
+        if not self._songs:
+            self.warn("红心歌单还没有加载完成。")
+            return
+        if not self.require_login("播放"):
+            return
+        self.playback.set_level_scope("liked")
+        self.playback.set_level(self._liked_level())
+        self.playback.set_queue(self._songs, 0)
+        self.playback.play_at(0)
+        self.window.open_player_page()
+
+    def _on_table_clicked(self, index) -> None:
+        if not index.isValid():
+            return
+        if index.column() == NetEaseSongModel.COL_LIKE:
+            return
+        song = self.model.song_at(index.row())
+        if song is not None:
+            self._play_song(song)
+
+    def _play_song(self, song: Song) -> None:
+        if not self.require_login("播放"):
+            return
+        self.playback.set_level_scope("liked")
+        self.playback.set_level(self._liked_level())
+        queue = list(self._songs)
+        try:
+            row = next(i for i, item in enumerate(queue) if item.id == song.id)
+        except StopIteration:
+            queue = [song]
+            row = 0
+        if [item.id for item in self.playback.queue] != [item.id for item in queue]:
+            self.playback.set_queue(queue, row)
+        self.playback.play_at(row)
+        self.window.open_player_page()
+
+    def _show_song_menu(self, song: Song, position, queue=None) -> None:
+        self.actions.show_menu(
+            self.table, song, list(self._songs) if queue is None else queue,
+            position)
 
     # ---------------------------------------------------------------- MV
 
@@ -726,7 +967,12 @@ class LikedPage(BasePage):
             directory = str(Path(self.cfg.get("download.output", "")).expanduser())
             index = index_audio(directory) if directory else {}
             downloaded = {song.id for song in songs if song.base in index}
-            return songs, downloaded, index, directory
+            profile = {}
+            try:
+                profile = dict(client.account() or {})
+            except Exception:
+                profile = dict(getattr(client, "_profile", {}) or {})
+            return songs, downloaded, index, directory, playlist, profile
 
         task = BackgroundTask(work, parent=self)
         holder["task"] = task
@@ -739,7 +985,7 @@ class LikedPage(BasePage):
     def _on_loaded(self, data, generation: int) -> None:
         if generation != self._load_generation or not self.is_logged_in():
             return
-        songs, downloaded, index, directory = data
+        songs, downloaded, index, directory, playlist, profile = data
         # 正在播的是这份红心歌单里的歌 → 让 controller 按 ID 重新定位；
         # 正在播本地音乐（id 为负）时不要碰队列，刷新列表不该打断它
         previous_ids = {song.id for song in self._songs}
@@ -749,8 +995,10 @@ class LikedPage(BasePage):
         self._songs = list(songs)
         self._local_index = dict(index)
         self._downloaded_dir = directory
+        self._apply_playlist(playlist, profile)
 
         self.model.set_songs(self._songs)
+        self._apply_search()
         self.model.set_downloaded(downloaded, directory)
         self._save_liked_order()
         self._sync_count(len(songs), len(downloaded))
@@ -827,13 +1075,27 @@ class LikedPage(BasePage):
         self._sync_count(len(self._songs), len(downloaded))
 
     def _sync_count(self, total: int, downloaded: int) -> None:
+        if hasattr(self, "songs_tab_btn"):
+            self.songs_tab_btn.setText(f"歌曲 {total}" if total else "歌曲")
         if total:
             self.count_label.setText(f"共 {total} 首 · 已下载 {downloaded} 首")
         else:
             self.count_label.setText("")
 
     def _apply_search(self) -> None:
-        self.proxy.set_query(self.search.text())
+        query = (self.search.text() or "").strip()
+        if not query:
+            songs = list(self._songs)
+        else:
+            words = [w for w in query.split() if w]
+            songs = [
+                song for song in self._songs
+                if all(word.lower() in song.search_text.lower() for word in words)
+            ]
+        self.model.set_songs(songs)
+        current = self.playback.current
+        if current is not None:
+            self.model.set_playing(current.id)
         self._keep_playing_visible()
 
     def _keep_playing_visible(self) -> None:
@@ -841,9 +1103,9 @@ class LikedPage(BasePage):
         row = self.model.row_of(current.id) if current is not None else None
         if row is None:
             return
-        index = self.proxy.mapFromSource(self.model.index(row, 0))
+        index = self.model.index(row, 0)
         if index.isValid():
-            self.table.selectRow(index.row())
+            self.table.selectRow(row)
             self.table.scrollTo(
                 index, QAbstractItemView.ScrollHint.PositionAtCenter
             )
@@ -851,25 +1113,7 @@ class LikedPage(BasePage):
     # ---------------------------------------------------------------- 播放
 
     def _on_clicked(self, index: QModelIndex) -> None:
-        if not index.isValid():
-            return
-        if not self.require_login("播放"):
-            return
-        source = self.proxy.mapToSource(index)
-        row = source.row()
-        song = self.model.song_at(row)
-        if song is None:
-            return
-
-        songs = self.model.songs()
-        # 从红心页开始的队列用自己的档位；换成别的页面的队列时再切回全局。
-        self.playback.set_level_scope("liked")
-        self.playback.set_level(self._liked_level())
-        # 队列不是这份红心歌单（例如刚才在播本地音乐）时，先换回来
-        if [item.id for item in self.playback.queue] != [item.id for item in songs]:
-            self.playback.set_queue(songs, row)
-        self.playback.play_at(row)
-        self.window.open_player_page()
+        self._on_table_clicked(index)
 
     def _on_track_changed(self, song) -> None:
         song_id = getattr(song, "id", None)
@@ -958,6 +1202,8 @@ class LikedPage(BasePage):
         self.model.set_songs([])
         self.model.set_playing(None)
         self.count_label.setText("")
+        if hasattr(self, "songs_tab_btn"):
+            self.songs_tab_btn.setText("歌曲")
         self.status_label.setText("登录后这里会显示你喜欢的音乐。")
         self.refresh_btn.setEnabled(True)
 
